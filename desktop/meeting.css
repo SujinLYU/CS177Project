@@ -174,6 +174,20 @@ select { display: block; width: 100%; background: #fff; border: 1px solid #dce5d
 .connection-input:disabled { opacity: .55; }
 .connection-actions { display: flex; align-items: center; gap: 17px; margin-top: 14px; }
 .settings-copy #backend-connection-status.error-text { color: #a16e55; }
+.google-account { padding: 13px 15px; margin: 15px 0; border: 1px solid var(--line); border-radius: 8px; background: #f2f5ec; }
+.google-account p { font-size: 12px; line-height: 1.7; overflow-wrap: anywhere; }
+.google-account .connection-actions { margin-top: 9px; }
+.google-form { display: grid; gap: 8px; }
+.google-form .field-label { margin: 9px 0 0; }
+.google-form textarea { min-height: 120px; }
+.google-form input { min-width: 0; }
+.google-form input:read-only { background: #f5f6f0; color: #7c8b72; }
+.google-time-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 13px; }
+.google-time-grid > label { display: grid; gap: 7px; }
+.google-receipt { margin-top: 12px; color: #829575; font-size: 11px; line-height: 1.7; overflow-wrap: anywhere; }
+.google-action-note { font-size: 11px; color: #78886e; line-height: 1.7; margin-top: 15px; }
+#google-connection-status.error-text { color: #a16e55; }
+@media (max-width: 600px) { .google-time-grid { grid-template-columns: 1fr; } }
 code { background: #edf2e5; border-radius: 4px; padding: 2px 4px; font-size: 10px; overflow-wrap: anywhere; }
 .toast { position: fixed; bottom: 22px; left: calc(50% + 110px); transform: translateX(-50%); z-index: 1000; max-width: min(480px, calc(100% - 260px)); border: 1px solid #dce5d1; border-radius: 9px; padding: 12px 17px; background: #f6faee; box-shadow: 0 5px 25px #33472b14; color: #66824f; font-size: 12px; line-height: 1.6; text-align: center; }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; }

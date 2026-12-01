@@ -143,3 +143,86 @@ test('pending approval remains tied to the exact approved draft during reanalysi
   assert.equal(merged.tasks[0].approvedDraft, 'Approved email');
   assert.equal(merged.tasks[0].draft, 'Approved email');
 });
+
+const GOOGLE_REQUEST_ID = '92af440c-6657-4f96-bc2f-ddc341b1591a';
+function googleAction(overrides = {}) {
+  return {
+    form: { accountEmail: 'owner@example.com', to: 'alex@example.com', subject: 'Reviewed subject', body: 'Reviewed email' },
+    requestId: GOOGLE_REQUEST_ID,
+    accountEmail: 'owner@example.com', state: 'failed', startedAt: NOW,
+    payload: { accountEmail: 'owner@example.com', to: ['alex@example.com'], subject: 'Reviewed subject', body: 'Reviewed email' },
+    error: { code: 'permission_denied', message: 'Reconnect Google to allow this action.' },
+    ...overrides,
+  };
+}
+
+test('Google form edits and exact failed request survive restart without storing credentials', () => {
+  const store = storage();
+  const action = googleAction();
+  action.form.to = 'An unfinished recipient';
+  action.accessToken = 'must-not-be-stored';
+  action.payload.accessToken = 'must-not-be-stored';
+  const meeting = createMeeting({ id: 'google', now: NOW, analysis: analysis([task({ googleAction: action })]) });
+  saveMeetings(store, { meetings: [meeting], selectedId: meeting.id });
+  const restored = loadMeetings(store).meetings[0].analysis.tasks[0];
+  assert.equal(restored.googleAction.form.to, 'An unfinished recipient');
+  assert.equal(restored.googleAction.requestId, GOOGLE_REQUEST_ID);
+  assert.equal(restored.googleAction.state, 'failed');
+  assert.deepEqual(restored.googleAction.payload.to, ['alex@example.com']);
+  assert.equal(restored.googleAction.error.code, 'permission_denied');
+  assert.equal(store.getItem(MEETING_STORE_KEY).includes('must-not-be-stored'), false);
+});
+
+test('an interrupted Google request restores as unknown and keeps the request for safe recovery', () => {
+  for (const type of ['email', 'schedule']) {
+    const store = storage();
+    const action = googleAction({ state: 'sending' });
+    const meeting = createMeeting({ id: type, now: NOW, analysis: analysis([task({ type, googleAction: action })]) });
+    saveMeetings(store, { meetings: [meeting], selectedId: type });
+    const restored = loadMeetings(store).meetings[0].analysis.tasks[0];
+    assert.equal(restored.status, 'suggested');
+    assert.equal(restored.googleAction.state, 'delivery_unknown');
+    assert.equal(restored.googleAction.requestId, GOOGLE_REQUEST_ID);
+    assert.equal(restored.googleAction.error.code, type === 'email' ? 'delivery_unknown' : 'calendar_unknown');
+  }
+});
+
+test('real Google completion requires a matching provider receipt and survives reanalysis', () => {
+  const receipt = { requestId: GOOGLE_REQUEST_ID, accountEmail: 'owner@example.com', providerId: 'provider-123', url: 'https://calendar.google.com/calendar/event?eid=example' };
+  const prior = analysis([task({ status: 'completed', completedAt: NOW, googleAction: googleAction({ state: 'completed', receipt }), result: { kind: 'google-action', text: 'The exact reviewed action' } })]);
+  const store = storage();
+  const meeting = createMeeting({ id: 'google', now: NOW, analysis: prior });
+  saveMeetings(store, { meetings: [meeting], selectedId: meeting.id });
+  const restored = loadMeetings(store).meetings[0].analysis;
+  assert.equal(restored.tasks[0].status, 'completed');
+  assert.equal(restored.tasks[0].result.kind, 'google-action');
+  assert.equal(restored.tasks[0].result.providerId, receipt.providerId);
+  const merged = mergeAnalysis(restored, analysis([task({ draft: 'A new AI draft' })]));
+  assert.deepEqual(merged.tasks[0].googleAction, restored.tasks[0].googleAction);
+  assert.equal(merged.tasks[0].result.text, 'The exact reviewed action');
+  const corrupt = createMeeting({ id: 'bad-receipt', now: NOW, analysis: analysis([task({ status: 'completed', googleAction: googleAction({ state: 'completed', receipt: { ...receipt, accountEmail: 'someone-else@example.com' } }), result: { kind: 'google-action', text: 'Unverified completion' } })]) });
+  assert.equal(corrupt.analysis.tasks[0].status, 'suggested');
+  assert.equal(corrupt.analysis.tasks[0].googleAction.state, 'delivery_unknown');
+  assert.equal(corrupt.analysis.tasks[0].result, undefined);
+});
+
+test('reanalysis retains reviewed Google forms, unknown failures, and omitted pending actions', () => {
+  const prior = analysis([task({ id: 'reviewed', generatedDraft: task().draft, googleAction: googleAction({ state: 'delivery_unknown', error: { code: 'delivery_unknown', message: 'Check Sent.' } }) })]);
+  const changed = mergeAnalysis(prior, analysis([task({ draft: 'Rewritten by AI' })]));
+  assert.equal(changed.tasks[0].id, 'reviewed');
+  assert.deepEqual(changed.tasks[0].googleAction, prior.tasks[0].googleAction);
+  assert.equal(changed.tasks[0].draft, task().draft);
+  const omitted = mergeAnalysis(prior, analysis([]));
+  assert.equal(omitted.tasks.length, 1);
+  assert.equal(omitted.tasks[0].googleAction.requestId, GOOGLE_REQUEST_ID);
+  const changedEvidence = mergeAnalysis(prior, analysis([task({ evidence: 'Different wording in a later transcript.' })]));
+  assert.ok(changedEvidence.tasks.some((item) => item.id === 'reviewed' && item.googleAction.state === 'delivery_unknown'));
+});
+
+test('fresh model output cannot introduce Google requests or provider receipts', () => {
+  const injected = task({ googleAction: googleAction(), result: { kind: 'google-action', text: 'Pretend sent' }, status: 'completed' });
+  const fresh = mergeAnalysis(null, analysis([injected])).tasks[0];
+  assert.equal(fresh.googleAction, undefined);
+  assert.equal(fresh.result, undefined);
+  assert.equal(fresh.status, 'suggested');
+});

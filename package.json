@@ -12,6 +12,7 @@
     "dev": "node --watch backend/run.mjs",
     "preview": "node server.mjs",
     "build:supabase": "node scripts/build-supabase.mjs",
+    "google:configure": "node scripts/configure-google.mjs",
     "test": "node --test",
     "desktop": "node scripts/run-desktop.mjs",
     "desktop:package": "node scripts/package-desktop.mjs"

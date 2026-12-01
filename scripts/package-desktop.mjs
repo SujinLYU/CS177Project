@@ -4,8 +4,10 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
+import { configForGooglePackage } from './google-owner-config.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const googleConfig = await configForGooglePackage(root);
 const pkg = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'));
 const electronPkg = JSON.parse(await readFile(join(root, 'node_modules/electron/package.json'), 'utf8'));
 const stage = await mkdtemp(join(tmpdir(), 'pip-desktop-package-'));
@@ -18,6 +20,9 @@ try {
     await cp(join(root, directory), join(stage, directory), { recursive: true, filter: (source) => !source.split(/[\\/]/).some((part) => part.startsWith('.') || part === 'node_modules') });
   }
   await cp(join(root, 'server.mjs'), join(stage, 'server.mjs'));
+  // A Desktop app registration is part of the installed client. It is separate
+  // from each user's OAuth tokens, which never enter the distributable.
+  await writeFile(join(stage, 'desktop/google-config.json'), `${JSON.stringify(googleConfig, null, 2)}\n`, { mode: 0o600 });
   await writeFile(join(stage, 'package.json'), JSON.stringify({ name: 'pip-desktop', productName: 'Pip', version: pkg.version, private: true, type: 'module', main: 'desktop/main.cjs' }, null, 2));
   const outputs = await packager({
     dir: stage,

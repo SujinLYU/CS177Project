@@ -1,4 +1,4 @@
-const { app, BrowserWindow, desktopCapturer, dialog, ipcMain, Menu, nativeImage, powerMonitor, safeStorage, screen, session, systemPreferences, Tray } = require('electron');
+const { app, BrowserWindow, desktopCapturer, dialog, ipcMain, Menu, nativeImage, powerMonitor, safeStorage, screen, session, shell, systemPreferences, Tray } = require('electron');
 const { readFile, writeFile, mkdir, rename, rm } = require('node:fs/promises');
 const { randomUUID } = require('node:crypto');
 const path = require('node:path');
@@ -30,6 +30,8 @@ let backendDetails = { aiConfigured: false, analysisModel: 'gpt-4o-mini', transc
 let backendConnected = false;
 let backendError = '';
 let backendConnectionMutation = false;
+let googleServicePromise;
+let googleOperation = '';
 
 app.setName('Pip');
 if (process.env.PIP_TEST_USER_DATA) app.setPath('userData', path.resolve(process.env.PIP_TEST_USER_DATA));
@@ -41,6 +43,111 @@ const safeError = (error, extraSecret = '') => {
 };
 
 function loadBackendModule() { return import('./backend-client.mjs'); }
+function loadGoogleModules() { return Promise.all([import('./google-service.mjs'), import('./google-store.mjs')]); }
+const GOOGLE_ERRORS = Object.freeze({
+  not_configured: 'Google connection is not configured in this build. Ask the project owner to add its public Google client ID.',
+  storage_unavailable: 'Google credentials could not be opened or saved securely. Unlock your system keychain and try again.',
+  not_connected: 'Connect your Google account in Settings first.',
+  account_changed: 'Your Google account changed. Review this action again before continuing.',
+  busy: 'Another Google operation is still in progress. Please wait or cancel the connection in Settings.',
+  oauth_cancelled: 'Google connection was cancelled.',
+  oauth_timeout: 'Google connection timed out. Try connecting again.',
+  oauth_denied: 'Google access was not granted. Connect again when you are ready.',
+  oauth_failed: 'Google connection could not be completed. Try connecting again.',
+  oauth_client_secret_required: 'This Pip build is missing its Google desktop client configuration. Ask the project owner to update Pip.',
+  permissions_missing: 'Google did not grant the required access. Reconnect and approve Gmail and Calendar access.',
+  reconnect_required: 'Your Google connection expired or was revoked. Reconnect in Settings.',
+  invalid_request: 'Review the recipients, message, or meeting details before continuing.',
+  request_conflict: 'This action has already been submitted with different details. Review its result before trying again.',
+  delivery_unknown: 'Gmail may have sent this email, but Pip could not confirm it. Check Sent mail before sending anything again.',
+  calendar_unknown: 'Google Calendar may have created this event, but Pip could not confirm it. Check your calendar before adding it again.',
+  google_unavailable: 'Google could not complete this request. Check your connection and try again.',
+  google_rate_limited: 'Google temporarily limited requests. Please wait and try again.',
+  google_rejected: 'Google rejected this request. Review its details and your account access.',
+  journal_full: 'Pip has reached its saved Google action limit. Existing delivery records have been kept.',
+});
+function googleFailure(error) {
+  const code = Object.hasOwn(GOOGLE_ERRORS, error?.code) ? error.code : 'google_unavailable';
+  return { ok: false, error: { code, message: GOOGLE_ERRORS[code] } };
+}
+function googleStatusSnapshot(status) {
+  return {
+    configured: status?.configured === true,
+    connected: status?.connected === true,
+    connecting: status?.connecting === true,
+    email: typeof status?.email === 'string' && status.email.length <= 320 ? status.email : null,
+    capabilities: { sendEmail: status?.capabilities?.sendEmail === true, addCalendarEvent: status?.capabilities?.addCalendarEvent === true },
+  };
+}
+async function googleService() {
+  if (!googleServicePromise) {
+    googleServicePromise = (async () => {
+      let clientId = '';
+      let clientSecret;
+      const validSecret = (value) => typeof value === 'string' && value.length >= 1 && value.length <= 512 && !/[\s\p{Cc}]/u.test(value);
+      try {
+        const raw = await readFile(path.join(__dirname, 'google-config.json'), 'utf8');
+        if (Buffer.byteLength(raw, 'utf8') > 16384) throw new Error();
+        const config = JSON.parse(raw);
+        if (typeof config?.clientId !== 'string' || (config.clientId !== '' && !/^[A-Za-z0-9_-]+\.apps\.googleusercontent\.com$/u.test(config.clientId))) throw new Error();
+        clientId = config.clientId;
+        if (Object.hasOwn(config, 'clientSecret')) {
+          if (!validSecret(config.clientSecret)) throw Object.assign(new Error(), { code: 'oauth_client_secret_required' });
+          clientSecret = config.clientSecret;
+        }
+      } catch (error) { if (error?.code !== 'ENOENT') throw Object.assign(new Error(), { code: error?.code === 'oauth_client_secret_required' ? error.code : 'not_configured' }); }
+      if (!app.isPackaged) {
+        try {
+          const raw = await readFile(path.join(__dirname, '.google-client.json'), 'utf8');
+          if (Buffer.byteLength(raw, 'utf8') > 16384) throw new Error();
+          const hidden = JSON.parse(raw);
+          if (!hidden || typeof hidden !== 'object' || Array.isArray(hidden) || Object.keys(hidden).some((key) => !['clientId', 'clientSecret'].includes(key)) || !clientId || hidden.clientId !== clientId || !validSecret(hidden.clientSecret)) throw new Error();
+          clientSecret = hidden.clientSecret;
+        } catch (error) { if (error?.code !== 'ENOENT') throw Object.assign(new Error(), { code: 'oauth_client_secret_required' }); }
+      }
+      const [{ createGoogleService }, { createGoogleStore }] = await loadGoogleModules();
+      const storage = createGoogleStore({ filePath: path.join(app.getPath('userData'), 'google-connection.json'), safeStorage });
+      return createGoogleService({ clientId, ...(clientSecret ? { clientSecret } : {}), storage, openExternal: async (value) => {
+        const url = new URL(value);
+        if (url.protocol !== 'https:' || url.hostname !== 'accounts.google.com' || url.pathname !== '/o/oauth2/v2/auth' || url.port || url.username || url.password || url.hash) throw Object.assign(new Error(), { code: 'oauth_failed' });
+        await shell.openExternal(url.href);
+      } });
+    })();
+    googleServicePromise.catch(() => { googleServicePromise = undefined; });
+  }
+  return googleServicePromise;
+}
+async function googleStatusAction(method) {
+  if (method === 'cancelConnect' && googleOperation && googleOperation !== 'connect') throw new Error(GOOGLE_ERRORS.busy);
+  try { return googleStatusSnapshot(await (await googleService())[method]()); }
+  catch (error) { throw new Error(googleFailure(error).error.message); }
+}
+async function runGoogleOperation(method, value, execution = false) {
+  if (googleOperation || quitApproved || quitDialogOpen) {
+    const failure = googleFailure({ code: 'busy' });
+    if (execution) return failure;
+    throw new Error(failure.error.message);
+  }
+  googleOperation = method;
+  try {
+    const result = await (await googleService())[method](value);
+    if (!execution) return googleStatusSnapshot(result);
+    if (!result || result.ok !== true || result.status !== 'completed' || typeof result.requestId !== 'string' || typeof result.providerId !== 'string' || typeof result.accountEmail !== 'string') throw new Error();
+    const output = { ok: true, status: 'completed', requestId: result.requestId, providerId: result.providerId, accountEmail: result.accountEmail };
+    if (typeof result.url === 'string') {
+      try {
+        const url = new URL(result.url);
+        if (url.protocol === 'https:' && !url.username && !url.password && !url.port && (url.hostname === 'calendar.google.com' || (url.hostname === 'www.google.com' && url.pathname.startsWith('/calendar/')) || url.hostname === 'mail.google.com')) output.url = url.href;
+      } catch { /* Ignore an unexpected provider link. */ }
+    }
+    return output;
+  } catch (error) {
+    const failure = googleFailure(execution && !Object.hasOwn(GOOGLE_ERRORS, error?.code)
+      ? { code: method === 'sendEmail' ? 'delivery_unknown' : 'calendar_unknown' } : error);
+    if (execution) return failure;
+    throw new Error(failure.error.message);
+  } finally { googleOperation = ''; }
+}
 const connectionPath = () => path.join(app.getPath('userData'), 'backend-connection.json');
 function ensureSecureStorage() {
   if (!safeStorage?.isEncryptionAvailable() || (process.platform === 'linux' && safeStorage.getSelectedStorageBackend() === 'basic_text')) {
@@ -216,6 +323,19 @@ function openPanel() {
 
 async function requestQuit() {
   if (quitDialogOpen) return;
+  if (googleOperation) {
+    quitDialogOpen = true;
+    openPanel();
+    try {
+      await dialog.showMessageBox(panelWindow || petWindow, {
+        type: 'info', title: 'Google operation in progress',
+        message: googleOperation === 'connect' ? 'Finish or cancel your Google connection in Settings first.' : 'Wait for your Google action to finish before quitting Pip.',
+        detail: 'Pip is keeping its delivery record up to date so this action is not accidentally repeated.',
+        buttons: ['Keep Pip open'], defaultId: 0, cancelId: 0,
+      });
+    } finally { quitDialogOpen = false; }
+    return;
+  }
   if (recordingStatus.recording || recordingStatus.transcribing || recordingStatus.hasUnsavedAudio || activeTranscriptions) {
     quitDialogOpen = true;
     openPanel();
@@ -294,6 +414,12 @@ function safeName(value, fallback, extension) {
 }
 
 function registerIPC() {
+  handle('pip:google-status', 'panel', () => googleStatusAction('getStatus'));
+  handle('pip:google-connect', 'panel', () => runGoogleOperation('connect'));
+  handle('pip:google-cancel-connect', 'panel', () => googleStatusAction('cancelConnect'));
+  handle('pip:google-disconnect', 'panel', () => runGoogleOperation('disconnect'));
+  handle('pip:google-send-email', 'panel', (value) => runGoogleOperation('sendEmail', value, true));
+  handle('pip:google-add-calendar-event', 'panel', (value) => runGoogleOperation('addCalendarEvent', value, true));
   handle('pip:get-config', 'either', getConfig);
   handle('pip:connect-backend', 'panel', async (value) => {
     if (backendMutationBlocked()) throw new Error('Finish the current recording, import, or analysis before changing the backend connection.');

@@ -1,5 +1,5 @@
 import { packager } from '@electron/packager';
-import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -9,6 +9,7 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const pkg = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'));
 const electronPkg = JSON.parse(await readFile(join(root, 'node_modules/electron/package.json'), 'utf8'));
 const stage = await mkdtemp(join(tmpdir(), 'pip-desktop-package-'));
+const buildStage = await mkdtemp(join(tmpdir(), 'pip-desktop-build-'));
 try {
   // A positive allowlist prevents .env, personal recordings, test artifacts,
   // Git history and the local dependency tree from entering the distribution.
@@ -20,7 +21,7 @@ try {
   await writeFile(join(stage, 'package.json'), JSON.stringify({ name: 'pip-desktop', productName: 'Pip', version: pkg.version, private: true, type: 'module', main: 'desktop/main.cjs' }, null, 2));
   const outputs = await packager({
     dir: stage,
-    out: join(root, 'dist'),
+    out: buildStage,
     name: 'Pip',
     executableName: 'Pip',
     platform: process.platform,
@@ -38,12 +39,25 @@ try {
     },
   });
   for (const output of outputs) {
+    const destination = join(root, 'dist', `Pip-${process.platform}-${process.arch}`);
     if (process.platform === 'darwin') {
       const application = join(output, 'Pip.app');
       const signing = spawnSync('/usr/bin/codesign', ['--force', '--deep', '--sign', '-', application], { encoding: 'utf8' });
       if (signing.status !== 0) throw new Error(`Local ad-hoc signing failed: ${signing.stderr}`);
-      console.log(`Pip desktop app: ${application}`);
-    } else console.log(`Pip desktop app: ${output}`);
+    }
+    // Replace generated artifacts only. Preserve unrelated files next to the app.
+    await mkdir(destination, { recursive: true });
+    for (const name of await readdir(output)) {
+      if (name.startsWith('.')) continue;
+      const target = join(destination, name);
+      await rm(target, { recursive: true, force: true });
+      await cp(join(output, name), target, { recursive: true, verbatimSymlinks: true });
+    }
+    if (process.platform === 'darwin') {
+      const verification = spawnSync('/usr/bin/codesign', ['--verify', '--deep', '--strict', join(destination, 'Pip.app')], { encoding: 'utf8' });
+      if (verification.status !== 0) throw new Error(`Packaged app verification failed: ${verification.stderr}`);
+    }
+    console.log(`Pip desktop app: ${process.platform === 'darwin' ? join(destination, 'Pip.app') : destination}`);
   }
-  console.log('API keys were not bundled. For packaged use, place .env next to Pip.app or in Pip’s user-data folder.');
-} finally { await rm(stage, { recursive: true, force: true }); }
+  console.log('AI credentials stay on the Pip backend. Connect with its address and connection code in Setup & permissions.');
+} finally { await Promise.all([rm(stage, { recursive: true, force: true }), rm(buildStage, { recursive: true, force: true })]); }

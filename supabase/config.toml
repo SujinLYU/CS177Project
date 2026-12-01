@@ -1,0 +1,5 @@
+[functions.pip-api]
+# The handler authenticates owner-issued demo codes itself. Every AI request
+# must pass the private authorization RPC before any provider secret is read.
+verify_jwt = false
+entrypoint = "./functions/pip-api/index.ts"

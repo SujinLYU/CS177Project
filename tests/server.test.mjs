@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { createAppServer, validateAIResult } from '../server.mjs';
+import { analyzeWithAI, createAppServer, validateAIResult } from '../server.mjs';
 import { SAMPLE_TRANSCRIPT } from '../extension/lib/sample.mjs';
 
 async function withServer(options, callback) {
@@ -27,7 +27,7 @@ test('demo API works without credentials; AI requires explicit mode and key', as
     assert.equal((await post(base, { transcript: SAMPLE_TRANSCRIPT })).status, 400);
     const unavailable = await post(base, { transcript: SAMPLE_TRANSCRIPT, mode: 'ai' });
     assert.equal(unavailable.status, 503);
-    assert.match((await unavailable.json()).error, /OPENAI_API_KEY/);
+    assert.match((await unavailable.json()).error, /backend setup/);
   });
 });
 
@@ -94,4 +94,96 @@ test('provider failure never silently falls back to demo', async () => {
     assert.ok(data.error);
     assert.equal(data.tasks, undefined);
   });
+});
+
+function analysisFixture(evidence) {
+  return {
+    title: 'Planning', summary: ['Follow up with design.'], decisions: [], actionItems: [],
+    tasks: [{ type: 'email', title: 'Follow up', description: 'Draft the follow-up.', owner: 'Maya', evidence, draft: 'To: [confirm recipient]\nHi team,', estimateMinutes: 4 }],
+  };
+}
+
+function completedAnalysis(result) {
+  return { status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text: JSON.stringify(result) }] }] };
+}
+
+function freezeDeep(value) {
+  if (value && typeof value === 'object') {
+    Object.values(value).forEach(freezeDeep);
+    Object.freeze(value);
+  }
+  return value;
+}
+
+test('whitespace-only evidence differences recover the exact original quote without mutating provider data', () => {
+  const quote = 'Maya: I\twill\n  send a follow-up email\u00a0to the design team.';
+  const transcript = `🌱 Planning notes\n${quote}\nWe will review progress later.`;
+  const evidence = 'Maya: I will send a follow-up email to the design team.';
+  const input = analysisFixture(evidence);
+  input.tasks[0].owner = 'Not a named participant';
+  input.actionItems = [{ title: 'Review progress', owner: 'Unassigned', evidence: 'We will\t review progress later.' }];
+  const original = structuredClone(input);
+  freezeDeep(input);
+  const result = validateAIResult(input, transcript);
+  assert.equal(result.tasks[0].evidence, quote);
+  assert.equal(result.tasks[0].owner, 'Unassigned');
+  assert.equal(result.actionItems[0].evidence, 'We will review progress later.');
+  assert.ok(transcript.includes(result.tasks[0].evidence));
+  assert.ok(transcript.includes(result.actionItems[0].evidence));
+  assert.deepEqual(input, original);
+});
+
+test('evidence matching still rejects altered words, punctuation, and negation', () => {
+  const transcript = 'Maya: I will not send a follow-up email to the design team.';
+  for (const evidence of [
+    'Maya: I will send a follow-up email to the design team.',
+    'Maya: I will not send a follow-up email to the product team.',
+    'Maya: I will not send a follow-up email to the design team!',
+  ]) {
+    assert.throws(() => validateAIResult(analysisFixture(evidence), transcript), /evidence.*transcript/i);
+  }
+});
+
+test('AI response errors identify safe failure reasons without leaking provider content or retrying', async (t) => {
+  const privateText = 'private-transcript-marker';
+  const providerText = 'private-provider-message-marker';
+  const malformedText = 'private-malformed-output-marker';
+  const transcript = `Maya: Please send a follow-up email about ${privateText}.`;
+  const invalidFields = analysisFixture(transcript);
+  invalidFields.tasks[0].draft = null;
+  const fabricated = analysisFixture(`Send ${providerText} to everyone.`);
+  const cases = [
+    { name: 'output token limit', payload: { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, output: [], error: { message: providerText } }, expected: /cut off/i },
+    { name: 'other incomplete response', payload: { status: 'incomplete', incomplete_details: { reason: providerText }, output: [] }, expected: /incomplete/i },
+    { name: 'refusal', payload: { status: 'completed', output: [{ type: 'message', content: [{ type: 'refusal', refusal: providerText }] }] }, expected: /declined/i },
+    { name: 'refusal within incomplete response', payload: { status: 'incomplete', output: [{ type: 'message', content: [{ type: 'refusal', refusal: providerText }] }] }, expected: /declined/i },
+    { name: 'malformed analysis JSON', payload: { status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text: `${malformedText} ${privateText}` }] }] }, expected: /unreadable/i },
+    { name: 'empty output', payload: { status: 'completed', output: [] }, expected: /no analysis/i },
+    { name: 'malformed payload', payload: { status: 'completed', output: providerText }, expected: /format/i },
+    { name: 'null output item', payload: { status: 'completed', output: [null] }, expected: /format/i },
+    { name: 'malformed fields', payload: completedAnalysis(invalidFields), expected: /format/i },
+    { name: 'array result', payload: completedAnalysis([]), expected: /format/i },
+    { name: 'null task', payload: completedAnalysis({ ...analysisFixture(transcript), tasks: [null] }), expected: /format/i },
+    { name: 'fabricated evidence', payload: completedAnalysis(fabricated), expected: /evidence.*transcript/i },
+  ];
+  for (const { name, payload, expected } of cases) {
+    await t.test(name, async () => {
+      let calls = 0;
+      await assert.rejects(analyzeWithAI(transcript, {
+        apiKey: 'synthetic-test-key',
+        fetchImpl: async () => {
+          calls += 1;
+          return { ok: true, json: async () => payload };
+        },
+      }), (error) => {
+        assert.equal(error.status, 502);
+        assert.match(error.message, expected);
+        for (const secret of [privateText, providerText, malformedText, 'synthetic-test-key']) {
+          assert.ok(!error.message.includes(secret));
+        }
+        return true;
+      });
+      assert.equal(calls, 1);
+    });
+  }
 });

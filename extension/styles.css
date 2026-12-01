@@ -10,3 +10,17 @@
 
 .preview-notice { padding: 10px 20px; display: flex; justify-content: center; gap: 18px; flex-wrap: wrap; background: #e5edda; color: #5d744a; font-size: 11px; line-height: 1.6; }
 .preview-notice a { text-decoration: underline; font-weight: 600; }
+.task-result-label { display: inline-block; margin-top: 9px; font-size: 9px; line-height: 1.5; color: #668052; background: #f0f5e9; border-radius: 5px; padding: 4px 7px; }
+.review-meta .prototype-badge { background: #f3eef8; color: #82728f; }
+.demo-result { display: flex; align-items: center; gap: 9px; padding: 13px 15px; border: 1px solid #dce8cf; border-radius: 9px; background: #eff6e8; color: #557541; font-size: 12px; line-height: 1.6; }
+.demo-result strong { font-weight: 550; }
+.demo-result .icon { flex-shrink: 0; }
+.review-secondary-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 16px; }
+.task-actions { align-items: center; flex-wrap: wrap; }
+.task-actions > .button { margin-left: auto; flex: 0 1 auto; white-space: normal; text-align: center; }
+.dismiss-review { margin-top: 16px; font-size: 9px; color: #949f88; }
+@media (max-width: 420px) {
+  .task-actions { gap: 16px; }
+  .task-actions .review-secondary-actions { width: 100%; }
+  .task-actions > .button { max-width: 100%; }
+}

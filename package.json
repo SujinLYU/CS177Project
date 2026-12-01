@@ -7,8 +7,11 @@
   "description": "A little companion that picks up meeting busywork for product managers.",
   "scripts": {
     "postinstall": "install-electron",
-    "start": "node --env-file-if-exists=.env server.mjs",
-    "dev": "node --watch --env-file-if-exists=.env server.mjs",
+    "start": "node backend/run.mjs",
+    "backend": "node backend/run.mjs",
+    "dev": "node --watch backend/run.mjs",
+    "preview": "node server.mjs",
+    "build:supabase": "node scripts/build-supabase.mjs",
     "test": "node --test",
     "desktop": "node scripts/run-desktop.mjs",
     "desktop:package": "node scripts/package-desktop.mjs"
@@ -18,6 +21,7 @@
   },
   "devDependencies": {
     "@electron/packager": "20.3.0",
-    "electron": "45.1.0"
+    "electron": "45.1.0",
+    "esbuild": "^0.28.2"
   }
 }

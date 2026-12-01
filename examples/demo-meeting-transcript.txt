@@ -1,0 +1,13 @@
+Meeting: Onboarding launch check-in
+
+Maya: Thanks for joining. Today we need to confirm the scope of the onboarding update and the next steps for the design team.
+Alex: Users are getting stuck at workspace setup. We agreed to simplify that screen and keep one clear primary action.
+Maya: Let's keep the existing release date. Extra onboarding tips will wait until the next iteration.
+Alex: The design review should focus on the simplified workspace setup and the updated empty state.
+Maya: I will send a follow-up email to the design team with today's decisions and the design review focus.
+Maya: I will schedule a 15-minute design check-in with Alex for next Tuesday to review the simplified workspace setup.
+Alex: Please confirm the exact time and timezone before sending the invitation.
+Maya: I will share a short progress update in the team channel with the agreed scope and next steps.
+Maya: I will add today's decisions to the meeting notes document.
+Alex: I will evaluate the onboarding experiment and decide which success metric to prioritize. That needs a separate review.
+Maya: Great. The key decisions are to simplify workspace setup, keep the release date, and defer extra onboarding tips.

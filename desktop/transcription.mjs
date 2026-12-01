@@ -1,4 +1,65 @@
 export const MAX_TRANSCRIPTION_BYTES = 24 * 1024 * 1024;
+const MAX_ERROR_BYTES = 8192;
+const ERROR_CODES = new Set([
+  'invalid_api_key', 'model_not_found', 'model_not_available', 'model_access_denied',
+  'permission_denied', 'insufficient_permissions', 'unsupported_country_region_territory',
+  'insufficient_quota', 'credit_balance_exhausted', 'organization_spend_limit_exceeded',
+  'project_spend_limit_exceeded', 'organization_usage_limit_exceeded',
+  'rate_limit_exceeded', 'rate_limit_error', 'slow_down',
+]);
+
+/** Read a small diagnostic envelope, never forwarding provider messages or IDs. */
+async function errorCodes(response) {
+  if (!response.body?.getReader) return new Set();
+  const reader = response.body.getReader();
+  const chunks = [];
+  let bytes = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      bytes += value.byteLength;
+      if (bytes > MAX_ERROR_BYTES) {
+        void reader.cancel().catch(() => {});
+        return new Set();
+      }
+      chunks.push(value);
+    }
+    const content = new Uint8Array(bytes);
+    let offset = 0;
+    for (const chunk of chunks) { content.set(chunk, offset); offset += chunk.byteLength; }
+    const payload = JSON.parse(new TextDecoder().decode(content));
+    return new Set([payload?.error?.code, payload?.error?.type].filter((code) => typeof code === 'string' && ERROR_CODES.has(code)));
+  } catch { return new Set(); }
+  finally { reader.releaseLock(); }
+}
+
+function providerError(status, codes) {
+  const retained = ' Your audio is retained for retry; save audio before restarting Pip.';
+  if (status === 401) {
+    return codes.has('invalid_api_key')
+      ? new Error('OpenAI rejected the backend credential (HTTP 401: invalid_api_key). Ask the project owner to replace it in backend setup.' + retained)
+      : new Error('OpenAI authentication failed (HTTP 401). Check the active API key, project membership, and key permissions for audio transcription.' + retained);
+  }
+  if (status === 403) {
+    if (codes.has('unsupported_country_region_territory')) return new Error('OpenAI denied access from this country or region (HTTP 403). Check OpenAI API supported countries and regions.' + retained);
+    if (['model_not_found', 'model_not_available', 'model_access_denied'].some((code) => codes.has(code))) return new Error('This project cannot access the configured transcription model (HTTP 403). Ask the project owner to check the transcription model in backend setup and the project’s model access.' + retained);
+    return new Error('OpenAI denied permission for transcription (HTTP 403). Check this API key’s audio/transcriptions permissions and the project’s model access. If those are enabled, check regional availability.' + retained);
+  }
+  if (status === 429) {
+    if (codes.has('credit_balance_exhausted')) return new Error('OpenAI API credits are exhausted (HTTP 429). Add API credits before retrying; waiting alone will not restore access.' + retained);
+    if (codes.has('project_spend_limit_exceeded')) return new Error('The OpenAI project spend limit was reached (HTTP 429). Review the project’s billing limits before retrying.' + retained);
+    if (codes.has('organization_spend_limit_exceeded')) return new Error('The OpenAI organization spend limit was reached (HTTP 429). Review the organization’s billing limits before retrying.' + retained);
+    if (codes.has('organization_usage_limit_exceeded')) return new Error('The OpenAI organization usage limit was reached (HTTP 429). Review the approved usage limit before retrying.' + retained);
+    if (codes.has('insufficient_quota')) return new Error('OpenAI API quota is exhausted (HTTP 429). Check API credits and project or organization limits before retrying; repeated retries will not restore quota.' + retained);
+    if (['rate_limit_exceeded', 'rate_limit_error', 'slow_down'].some((code) => codes.has(code))) return new Error('The OpenAI transcription rate limit was reached (HTTP 429). Wait before retrying the pending segments and reduce the request rate.' + retained);
+    return new Error('The OpenAI transcription rate or quota limit was reached (HTTP 429). Check API billing and limits before retrying the pending segments.' + retained);
+  }
+  if (status === 404) return new Error('The configured transcription model was not found or is unavailable to this project (HTTP 404). Ask the project owner to check the transcription model in backend setup and project model access.' + retained);
+  if (status === 413) return new Error('The transcription service rejected a large audio segment (HTTP 413). Save the recording and retry a shorter segment.');
+  if ([400, 422].includes(status)) return new Error(`The transcription request was rejected (HTTP ${status}). Check the configured transcription model, audio format, and language hint.` + retained);
+  return new Error(`The transcription service returned HTTP ${status}. Retry after the service recovers.` + retained);
+}
 
 /** Only accept the PCM WAV format produced by the capture worklet. */
 export function validateAudio(audio, mimeType = 'audio/wav') {
@@ -18,11 +79,11 @@ export function validateAudio(audio, mimeType = 'audio/wav') {
   return audio;
 }
 
-/** Runs in Electron's main process. Never expose the key to the renderer. */
+/** Portable backend request. Credentials are supplied from backend-only storage. */
 export async function transcribeAudio({ audio, mimeType = 'audio/wav', language, apiKey, model = 'gpt-transcribe', fetchImpl = fetch } = {}) {
   validateAudio(audio, mimeType);
-  if (typeof apiKey !== 'string' || !apiKey.trim()) throw new Error('Transcription is not configured. Add OPENAI_API_KEY to your .env file and restart Pip. Your recording can still be saved.');
-  if (typeof model !== 'string' || !/^[a-zA-Z0-9._-]{1,100}$/.test(model)) throw new Error('OPENAI_TRANSCRIBE_MODEL is invalid. Check the configured transcription model.');
+  if (typeof apiKey !== 'string' || !apiKey.trim()) throw new Error('Transcription is not configured. Ask the project owner to finish backend setup. Your recording can still be saved.');
+  if (typeof model !== 'string' || !/^[a-zA-Z0-9._-]{1,100}$/.test(model)) throw new Error('The transcription model is invalid. Ask the project owner to check it in backend setup.');
   if (language && (typeof language !== 'string' || !/^[a-z]{2,3}$/.test(language))) throw new Error('Choose a two-letter language code or automatic language detection.');
   const form = new FormData();
   form.append('file', new Blob([audio], { type: mimeType }), 'meeting.wav');
@@ -40,11 +101,7 @@ export async function transcribeAudio({ audio, mimeType = 'audio/wav', language,
     throw new Error('Could not reach the transcription service. Check your connection, then retry the pending segments.');
   }
   if (!response.ok) {
-    if ([401, 403].includes(response.status)) throw new Error('The transcription service rejected access. Check OPENAI_API_KEY and model access, then restart Pip.');
-    if (response.status === 429) throw new Error('The transcription rate or quota limit was reached. Check your API account, then retry the pending segments.');
-    if (response.status === 413) throw new Error('The transcription service rejected a large audio segment. Save the recording and retry a shorter segment.');
-    if ([400, 404, 422].includes(response.status)) throw new Error('The transcription request was rejected. Check OPENAI_TRANSCRIBE_MODEL and whether your account can use it.');
-    throw new Error(`The transcription service returned HTTP ${response.status}. Your recording is retained for retry.`);
+    throw providerError(response.status, await errorCodes(response));
   }
   try {
     const payload = await response.json();

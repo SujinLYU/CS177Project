@@ -15,7 +15,7 @@ npm install
 npm run desktop
 ```
 
-在 **Setup & permissions** 中填写后端地址和项目负责人提供的连接码，再点击 **Connect**。使用者不需要 OpenAI API key。未连接时仍可导入会议文本，使用 **Local rules demo** 演示任务流程；语音转写与真实 AI 分析需要可用的后端。
+在 **Setup & permissions** 中点击 **Connect Google**，登录后自动连接内置 AI 后端。使用者不需要 OpenAI API key。未连接时仍可导入会议文本，使用 **Local rules demo** 演示任务流程；语音转写与真实 AI 分析需要可用的后端。
 
 仓库包含 Supabase 后端与本地开发后端，不需要配置文件中的环境变量。当前项目已由用户跑通云端文本分析；云端部署、Vault 密钥保存与连接码发放见 [后端部署说明](docs/BACKEND.md)。Google 登录使用单独的桌面授权，项目方导入一次 Desktop app OAuth 配置后，下载者只需登录自己的账号。
 
@@ -71,7 +71,7 @@ npm test
 
 ## 真实 AI：Pip 后端
 
-Supabase 版本把 AI 密钥保存在项目的 Vault 中，桌面应用只保存连接码。项目负责人部署一次后，可以向评审发放有有效期和调用次数上限的连接码；不需要每位评审注册 OpenAI 账号。连接码允许使用项目负责人的 AI 额度，应按演示需要发放与撤销。云端配置步骤见 [docs/BACKEND.md](docs/BACKEND.md)。
+Supabase 版本把 AI 密钥保存在项目的 Vault 中。新版桌面默认使用 Google 身份自动鉴权；连接码仅供高级开发模式使用。项目负责人部署 Google 鉴权更新后，评审只需登录 Google；不需要注册 OpenAI 账号或配置 Supabase。云端配置步骤见 [docs/BACKEND.md](docs/BACKEND.md)。
 
 也可以先在开发机器运行本地后端：
 

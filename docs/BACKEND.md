@@ -1,8 +1,25 @@
 # Pip 后端
 
-Pip 桌面版把转写与任务分析交给后端。使用者只需要后端地址和项目负责人发放的连接码；OpenAI API key 留在后端，不进入安装包或桌面界面。Google 邮件和日历使用桌面端独立 OAuth 与 API，不经过这个 AI 后端；配置和验证状态见 [GOOGLE.md](GOOGLE.md)。
+Pip 桌面版把转写与任务分析交给后端。新版使用者只需要登录 Google；OpenAI API key 留在后端，不进入安装包或桌面界面。同一 Google 登录也用于邮件和日历；其 API 操作直接由桌面端执行，不经过 AI 后端。配置和验证状态见 [GOOGLE.md](GOOGLE.md)。
 
 **当前状态：用户已完成数据库、函数、Vault 与连接码配置，并确认上传 transcript 后真实 AI 任务生成成功。** 公开健康检查返回 200，未提供连接码的配置请求返回 401 `invalid_access_code`。应用预填 `https://tcfmjrlfhjbvczycoyxu.supabase.co/functions/v1/pip-api`。云端音频转写仍需单独验证。也可以使用下方的本地后端验证连接流程，或离线使用 Local rules demo。
+
+## Google 自动登录更新（新版）
+
+**本地实现与安装包已更新；云端仍需要负责人完成下面两步。** 已有 Vault AI 密钥和模型配置保持不变，不需要新增密钥或环境文件。
+
+1. 在 Supabase SQL Editor 新建查询，执行完整的 [`20261130000001_google_backend_auth.sql`](../supabase/migrations/20261130000001_google_backend_auth.sql)。已有项目不必重跑第一份迁移。
+2. 在 Edge Functions → pip-api → Code，用 `npm run build:supabase` 生成的 `artifacts/supabase/pip-api/index.ts` 替换函数并部署；保持平台 Verify JWT 关闭，函数内部会验证 Google 签名、受众、签发者和有效期。
+
+然后完全退出并打开新版 Pip，登录 Google；已有授权可自动刷新。设置显示 AI ready 后，用示例 transcript 验证分析。当前仅完成自动测试，尚未验证此更新的云端端到端流程。
+
+普通下载者不需要后端地址或连接码。旧连接码仍兼容，但新版仅在 Advanced developer 设置中显式启用；退出 Google 不会退回旧码。ID token 只从主进程发往固定 Pip 后端，access/refresh token 不发往 Supabase，AI key 不进入安装包。
+
+默认 Google AI 限额为每账号每天 200 次、全项目每天 500 次、累计 1000 次，每账号每分钟 60 次，同时最多 2 次、全局最多 4 次。配置检查不计费；分析和转写分别计次。这是请求上限，不是美元费用上限。负责人可在私有 `pip_private.google_ai_policy` 表调整限制；可用 `pip_backend_block_google_user(subject, true)` 停用账号。所有新增表启用 RLS，鉴权 RPC 仅 service_role 可调用。
+
+Google 请求使用 `Authorization: Bearer <ID token>` 和 `X-Pip-Auth: google`；旧码请求不加此标头。Google Testing 的测试用户要求仍适用，不能通过此更新绕过 Google 审核。
+
+以下首次部署/连接码说明供负责人和旧版开发客户端使用。
 
 ## 云端部署：项目负责人操作一次
 

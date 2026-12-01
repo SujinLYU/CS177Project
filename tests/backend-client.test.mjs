@@ -146,3 +146,40 @@ test('malformed or oversized replies cannot replace valid meeting data or leak p
     return true;
   });
 });
+
+test('Google backend credentials are fetched per request and sent only to the built-in endpoint', async () => {
+  let credentials = 0; let requests = 0;
+  const credentialProvider = async () => ({ idToken: `header.payload.signature${++credentials}`, accountEmail: 'reviewer@example.com' });
+  for (const baseUrl of ['https://other.example.test', 'http://localhost:4174', `${DEFAULT_BACKEND_URL}/other`, 'https://tcfmjrlfhjbvczycoyxu.supabase.co']) {
+    assert.throws(() => createBackendClient({ baseUrl, credentialProvider }), /built-in/);
+  }
+  assert.equal(credentials, 0);
+  const client = createBackendClient({ credentialProvider, accessCode: 'legacy-not-used', fetchImpl: async (url, options) => {
+    requests++;
+    assert.equal(url, `${DEFAULT_BACKEND_URL}/v1/config`);
+    assert.equal(options.headers.Authorization, `Bearer header.payload.signature${requests}`);
+    assert.equal(options.headers['X-Pip-Auth'], 'google');
+    assert.equal(options.redirect, 'error');
+    return response({ aiConfigured: true, analysisModel: 'a', transcriptionModel: 't', idToken: 'private' });
+  } });
+  await client.getConfig(); await client.getConfig();
+  assert.equal(credentials, 2); assert.equal(requests, 2);
+});
+
+test('Google credential failures never reach the network or expose token provider diagnostics', async () => {
+  let calls = 0;
+  for (const provider of [async () => { throw new Error('private-id-token'); }, async () => ({ idToken: 'not-a-jwt', accountEmail: 'person@example.com' }), async () => ({ idToken: 'a.b.c', accountEmail: '' })]) {
+    const client = createBackendClient({ credentialProvider: provider, fetchImpl: async () => { calls++; } });
+    await assert.rejects(client.getConfig(), (error) => /Sign in to Google/.test(error.message) && !error.message.includes('private'));
+  }
+  assert.equal(calls, 0);
+});
+
+test('cloud Google authentication and usage errors use safe fixed copy without retry', async () => {
+  for (const [code, status] of [['google_auth_required', 401], ['google_auth_unavailable', 503], ['account_blocked', 403], ['daily_quota', 429], ['service_quota', 429]]) {
+    let calls = 0;
+    const client = createBackendClient({ credentialProvider: async () => ({ idToken: 'header.payload.signature', accountEmail: 'person@example.com' }), fetchImpl: async () => { calls++; return response({ code, error: 'private identity token' }, status); } });
+    await assert.rejects(client.getConfig(), (error) => error.status === status && !error.message.includes('private'));
+    assert.equal(calls, 1);
+  }
+});

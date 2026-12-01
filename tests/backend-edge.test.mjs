@@ -25,7 +25,7 @@ function fixture(options = {}) {
   return { calls, provider, handler: createPipHandler({ rpc, analyze, transcribe, validateAudio, ...options }) };
 }
 
-test('Edge health is public but every AI route requires an owner-issued bearer code', async () => {
+test('Edge health is public but every AI route requires authentication', async () => {
   const { handler, calls, provider } = fixture();
   assert.deepEqual(await (await handler(new Request(BASE + '/health'))).json(), { ok: true, service: 'pip-backend' });
   for (const path of ['/v1/config', '/v1/analyze', '/v1/transcribe']) {
@@ -106,4 +106,46 @@ test('Supabase RPC transports only hashes and service credentials to the fixed d
   await assert.rejects(rpc('pip_backend_configure', {}), /Unsupported/);
   const broken = createSupabaseRpc({ projectUrl: 'https://example.supabase.co', serviceRoleKey: 'synthetic-service-role', fetchImpl: async () => ({ ok: false, text: async () => KEY }) });
   await assert.rejects(broken('pip_backend_authorize', {}), (error) => !error.message.includes(KEY));
+});
+
+test('Google auth verifies the token before RPC, body consumption or provider use', async () => {
+  for (const code of ['google_auth_required', 'google_auth_unavailable']) {
+    const { handler, calls, provider } = fixture({ verifyGoogleIdToken: async () => { throw Object.assign(new Error('private-token-material'), { code }); } });
+    const response = await handler(req('/v1/analyze', { transcript: TRANSCRIPT }, { 'X-Pip-Auth': 'google', Authorization: 'Bearer synthetic.google.token' }));
+    assert.equal(response.status, code === 'google_auth_required' ? 401 : 503); assert.equal((await response.json()).code, code);
+    assert.deepEqual(calls, []); assert.deepEqual(provider, []);
+  }
+  const { handler, calls } = fixture({ verifyGoogleIdToken: async () => { throw new Error('Must not verify unsupported mode'); } });
+  assert.equal((await handler(req('/v1/config', undefined, { 'X-Pip-Auth': 'unknown' }))).status, 401);
+  assert.equal((await handler(req('/v1/config', undefined, { 'X-Pip-Auth': 'google', Authorization: '' }))).status, 401);
+  assert.deepEqual(calls, []);
+});
+
+test('Google auth passes only verified subject/email to service RPC and never exposes tokens or Vault credentials', async () => {
+  const idToken = 'synthetic.google.idtoken'; let verified;
+  const { handler, calls } = fixture({ verifyGoogleIdToken: async (value) => { verified = value; return { sub: '123456789', email: 'reviewer@example.com' }; } });
+  const headers = { 'X-Pip-Auth': 'google', Authorization: `Bearer ${idToken}` };
+  const config = await handler(req('/v1/config', undefined, headers)); assert.equal(config.status, 200);
+  assert.deepEqual(await config.json(), { aiConfigured: true, analysisModel: 'gpt-4o-mini', transcriptionModel: 'gpt-transcribe' });
+  calls.length = 0;
+  assert.equal((await handler(req('/v1/analyze', { transcript: TRANSCRIPT, email: 'attacker@example.com' }, headers))).status, 200);
+  assert.equal(verified, idToken);
+  assert.deepEqual(calls, [
+    { name: 'pip_backend_authorize_google', parameters: { p_subject: '123456789', p_email: 'reviewer@example.com', p_consume: false } },
+    { name: 'pip_backend_authorize_google', parameters: { p_subject: '123456789', p_email: 'reviewer@example.com', p_consume: true } },
+    { name: 'pip_backend_release', parameters: { p_request_id: 'synthetic-lease' } },
+  ]);
+  assert.ok(!JSON.stringify(calls).includes(idToken)); assert.ok(!JSON.stringify(calls).includes('attacker'));
+});
+
+test('Google account blocking and daily/cumulative budgets stop provider calls; missing migration fails closed', async () => {
+  const verifyGoogleIdToken = async () => ({ sub: '123456789', email: 'reviewer@example.com' });
+  const headers = { 'X-Pip-Auth': 'google', Authorization: 'Bearer synthetic.google.idtoken' };
+  for (const code of ['account_blocked', 'daily_quota', 'service_quota', 'busy', 'rate_limited']) {
+    const { handler, provider } = fixture({ verifyGoogleIdToken, rpc: async () => ({ ok: false, code, apiKey: KEY }) });
+    const response = await handler(req('/v1/analyze', { transcript: TRANSCRIPT }, headers));
+    assert.equal(response.status, code === 'account_blocked' ? 403 : 429); assert.equal((await response.json()).code, code); assert.deepEqual(provider, []);
+  }
+  const { handler, provider } = fixture({ verifyGoogleIdToken, rpc: async () => { throw new Error('Function missing'); } });
+  assert.equal((await (await handler(req('/v1/config', undefined, headers))).json()).code, 'backend_error'); assert.deepEqual(provider, []);
 });

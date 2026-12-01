@@ -64,5 +64,5 @@ try {
     }
     console.log(`Pip desktop app: ${process.platform === 'darwin' ? join(destination, 'Pip.app') : destination}`);
   }
-  console.log('AI credentials stay on the Pip backend. Connect with its address and connection code in Setup & permissions.');
+  console.log('AI credentials stay on the Pip backend. Sign in to Google in Setup & permissions after deploying the Google backend update.');
 } finally { await Promise.all([rm(stage, { recursive: true, force: true }), rm(buildStage, { recursive: true, force: true })]); }

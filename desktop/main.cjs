@@ -10,6 +10,7 @@ const PANEL_FILE = path.join(__dirname, 'meeting.html');
 const PET_URL = pathToFileURL(PET_FILE).href;
 const PANEL_URL = pathToFileURL(PANEL_FILE).href;
 const PET_SIZE = { width: 300, height: 190 };
+const DEFAULT_BACKEND_URL = 'https://tcfmjrlfhjbvczycoyxu.supabase.co/functions/v1/pip-api';
 let petWindow;
 let panelWindow;
 let tray;
@@ -30,6 +31,11 @@ let backendDetails = { aiConfigured: false, analysisModel: 'gpt-4o-mini', transc
 let backendConnected = false;
 let backendError = '';
 let backendConnectionMutation = false;
+let backendAuthMode = 'google';
+let backendAuth = 'none';
+let backendEmail = null;
+let backendGeneration = 0;
+let backendConfigSequence = 0;
 let googleServicePromise;
 let googleOperation = '';
 
@@ -123,13 +129,16 @@ async function googleStatusAction(method) {
   catch (error) { throw new Error(googleFailure(error).error.message); }
 }
 async function runGoogleOperation(method, value, execution = false) {
-  if (googleOperation || quitApproved || quitDialogOpen) {
+  const changesAccount = ['connect', 'disconnect'].includes(method);
+  if (googleOperation || quitApproved || quitDialogOpen || (changesAccount && backendMutationBlocked())) {
     const failure = googleFailure({ code: 'busy' });
     if (execution) return failure;
     throw new Error(failure.error.message);
   }
   googleOperation = method;
+  if (changesAccount) { backendAuthMode = 'google'; invalidateBackend(); }
   try {
+    if (changesAccount) await saveBackendAuthMode('google');
     const result = await (await googleService())[method](value);
     if (!execution) return googleStatusSnapshot(result);
     if (!result || result.ok !== true || result.status !== 'completed' || typeof result.requestId !== 'string' || typeof result.providerId !== 'string' || typeof result.accountEmail !== 'string') throw new Error();
@@ -149,6 +158,27 @@ async function runGoogleOperation(method, value, execution = false) {
   } finally { googleOperation = ''; }
 }
 const connectionPath = () => path.join(app.getPath('userData'), 'backend-connection.json');
+const authModePath = () => path.join(app.getPath('userData'), 'backend-auth.json');
+function invalidateBackend() { backendGeneration += 1; backendConnected = false; backendAuth = 'none'; backendEmail = null; backendError = ''; }
+async function loadBackendAuthMode() {
+  backendAuthMode = 'google';
+  try {
+    const raw = await readFile(authModePath(), 'utf8');
+    if (raw.length > 1024) return;
+    const saved = JSON.parse(raw);
+    if (saved?.authMode === 'code') backendAuthMode = 'code';
+  } catch { /* Missing or damaged preferences always use Google, never a saved code. */ }
+}
+async function saveBackendAuthMode(authMode) {
+  const destination = authModePath();
+  const temporary = `${destination}.${randomUUID()}.tmp`;
+  try {
+    await mkdir(path.dirname(destination), { recursive: true, mode: 0o700 });
+    await writeFile(temporary, JSON.stringify({ authMode }), { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+    await rename(temporary, destination);
+  } catch { throw Object.assign(new Error('Pip could not save the sign-in preference. Check that its application data folder is writable.'), { code: 'storage_unavailable' }); }
+  finally { await rm(temporary, { force: true }).catch(() => {}); }
+}
 function ensureSecureStorage() {
   if (!safeStorage?.isEncryptionAvailable() || (process.platform === 'linux' && safeStorage.getSelectedStorageBackend() === 'basic_text')) {
     throw new Error('Secure credential storage is unavailable. Unlock your system keychain or password manager, then reconnect Pip.');
@@ -190,12 +220,53 @@ async function saveBackendConnection(connection) {
 }
 
 function backendMutationBlocked() {
-  return backendConnectionMutation || recordingCommandPending || demoCommandPending || transcriptImportActive || recordingStatus.recording || recordingStatus.transcribing || recordingStatus.audioTesting || recordingStatus.importingTranscript || activeTranscriptions || analysisRunning;
+  return backendConnectionMutation || googleOperation || recordingCommandPending || demoCommandPending || transcriptImportActive || recordingStatus.recording || recordingStatus.transcribing || recordingStatus.audioTesting || recordingStatus.importingTranscript || activeTranscriptions || analysisRunning;
 }
+function backendAuthChanging() { return backendConnectionMutation || recordingStatus.connectingBackend || ['connect', 'disconnect'].includes(googleOperation); }
 
-async function backendClient(connection = backendConnection) {
+async function backendClient(connection) {
   const { createBackendClient } = await loadBackendModule();
   return createBackendClient(connection);
+}
+async function backendContext() {
+  const generation = backendGeneration;
+  const changed = () => generation !== backendGeneration || ['connect', 'disconnect'].includes(googleOperation);
+  const stale = () => new Error('Your AI sign-in changed. Review the connected account and try again.');
+  if (changed()) return null;
+  if (backendAuthMode === 'code') {
+    const connection = backendConnection;
+    if (!connection.accessCode) return null;
+    return { auth: 'code', email: null, url: connection.baseUrl, client: await backendClient(connection), check: async () => { if (changed() || backendAuthMode !== 'code' || backendConnection !== connection) throw stale(); } };
+  }
+  let service; let status;
+  try { service = await googleService(); status = await service.getStatus(); }
+  catch (error) { throw new Error(googleFailure(error).error.message); }
+  if (changed()) throw stale();
+  if (!status.connected || !status.email) return null;
+  const email = status.email;
+  const check = async () => {
+    if (changed() || backendAuthMode !== 'google') throw stale();
+    let current;
+    try { current = await service.getStatus(); }
+    catch (error) { throw new Error(googleFailure(error).error.message); }
+    if (changed() || !current.connected || current.email !== email) throw stale();
+  };
+  const client = await backendClient({ baseUrl: DEFAULT_BACKEND_URL, credentialProvider: async () => {
+    await check();
+    const credential = await service.getBackendCredential();
+    await check();
+    if (credential.accountEmail !== email) throw stale();
+    return credential;
+  } });
+  return { auth: 'google', email, url: DEFAULT_BACKEND_URL, client, check };
+}
+async function runBackendRequest(method, value) {
+  const context = await backendContext();
+  if (!context) throw new Error('Sign in to Google in Settings before using Pip AI.');
+  await context.check();
+  const result = await context.client[method](value);
+  await context.check();
+  return result;
 }
 
 function senderIs(event, role = 'either') {
@@ -223,7 +294,9 @@ function configSnapshot() {
     aiConfigured: backendConnected && backendDetails.aiConfigured,
     transcriptionModel: backendDetails.transcriptionModel,
     analysisModel: backendDetails.analysisModel,
-    backendUrl: backendConnection.baseUrl,
+    backendUrl: backendAuthMode === 'code' ? backendConnection.baseUrl : DEFAULT_BACKEND_URL,
+    backendAuth,
+    backendEmail,
     backendConnected,
     backendSaved: Boolean(backendConnection.accessCode),
     backendError,
@@ -235,14 +308,19 @@ function configSnapshot() {
 }
 
 async function getConfig() {
-  const connection = backendConnection;
-  if (connection.accessCode && !backendConnectionMutation) {
-    try {
-      const details = await (await backendClient(connection)).getConfig();
-      if (backendConnection === connection) { backendDetails = details; backendConnected = true; backendError = ''; }
-    } catch (error) {
-      if (backendConnection === connection) { backendConnected = false; backendError = safeError(error).message; }
-    }
+  const generation = backendGeneration;
+  const sequence = ++backendConfigSequence;
+  if (backendConnectionMutation || ['connect', 'disconnect'].includes(googleOperation)) return configSnapshot();
+  try {
+    const context = await backendContext();
+    if (generation !== backendGeneration || sequence !== backendConfigSequence) return configSnapshot();
+    backendAuth = context?.auth || 'none'; backendEmail = context?.email || null;
+    if (!context) { backendConnected = false; backendError = ''; return configSnapshot(); }
+    const details = await context.client.getConfig();
+    await context.check();
+    if (generation === backendGeneration && sequence === backendConfigSequence) { backendDetails = details; backendConnected = true; backendError = ''; }
+  } catch (error) {
+    if (generation === backendGeneration && sequence === backendConfigSequence) { backendConnected = false; backendError = safeError(error).message; }
   }
   return configSnapshot();
 }
@@ -431,9 +509,12 @@ function registerIPC() {
       const connection = normalizeBackendConnection(value);
       const details = await (await backendClient(connection)).getConfig();
       await saveBackendConnection(connection);
+      await saveBackendAuthMode('code');
+      backendAuthMode = 'code'; invalidateBackend();
       backendConnection = connection;
       backendDetails = details;
       backendConnected = true;
+      backendAuth = 'code';
       backendError = '';
       return configSnapshot();
     } catch (error) { throw safeError(error, typeof value.accessCode === 'string' ? value.accessCode.trim() : ''); }
@@ -446,6 +527,7 @@ function registerIPC() {
       try { await rm(connectionPath(), { force: true }); }
       catch { throw new Error('Pip could not remove the saved connection. Check that its application data folder is writable and try again.'); }
       backendConnection = { ...backendConnection, accessCode: '' };
+      await saveBackendAuthMode('google'); backendAuthMode = 'google'; invalidateBackend();
       backendConnected = false;
       backendError = '';
       return configSnapshot();
@@ -457,7 +539,7 @@ function registerIPC() {
   handle('pip:recording-command', 'pet', (action) => {
     if (!['start', 'stop'].includes(action)) throw new Error('Choose start or stop recording.');
     if (!panelReady || !panelWindow || panelWindow.isDestroyed()) throw new Error('Pip is still opening. Try again in a moment.');
-    if (backendConnectionMutation || recordingStatus.connectingBackend) throw new Error('Please wait for the backend connection to finish.');
+    if (backendAuthChanging()) throw new Error('Please wait for the backend connection to finish.');
     if (recordingCommandPending || recordingStatus.audioTesting || ['preparing', 'stopping'].includes(recordingStatus.phase)) throw new Error('Pip is connecting or finishing audio. Please wait.');
     if (demoCommandPending || transcriptImportActive || recordingStatus.importingTranscript) throw new Error('Please finish choosing the transcript first.');
     if (action === 'start' && (recordingStatus.recording || recordingStatus.transcribing)) throw new Error('Finish the current recording first.');
@@ -470,7 +552,7 @@ function registerIPC() {
   });
   handle('pip:demo-workflow', 'pet', () => {
     if (!panelReady || !panelWindow || panelWindow.isDestroyed()) throw new Error('Pip is still opening. Try again in a moment.');
-    if (backendConnectionMutation || recordingStatus.connectingBackend) throw new Error('Please wait for the backend connection to finish.');
+    if (backendAuthChanging()) throw new Error('Please wait for the backend connection to finish.');
     if (recordingCommandPending || recordingStatus.recording || recordingStatus.transcribing || recordingStatus.audioTesting || activeTranscriptions) throw new Error('Finish the current recording or audio test before importing a transcript.');
     if (demoCommandPending || transcriptImportActive || recordingStatus.importingTranscript) throw new Error('Please finish choosing the transcript first.');
     demoCommandPending = true;
@@ -481,7 +563,7 @@ function registerIPC() {
     return true;
   });
   handle('pip:import-transcript', 'panel', async () => {
-    if (backendConnectionMutation || recordingStatus.connectingBackend) throw new Error('Please wait for the backend connection to finish.');
+    if (backendAuthChanging()) throw new Error('Please wait for the backend connection to finish.');
     if (recordingCommandPending || recordingStatus.recording || recordingStatus.transcribing || recordingStatus.audioTesting || activeTranscriptions) throw new Error('Finish the current recording or audio test before importing a transcript.');
     // The renderer announces importingTranscript before invoking this handler.
     // Only this main-process lock distinguishes a second native file dialog.
@@ -523,7 +605,7 @@ function registerIPC() {
     broadcastStatus(); return recordingStatus;
   });
   handle('pip:microphone', 'panel', async () => {
-    if (backendConnectionMutation || recordingStatus.connectingBackend) throw new Error('Please wait for the backend connection to finish.');
+    if (backendAuthChanging()) throw new Error('Please wait for the backend connection to finish.');
     if (transcriptImportActive || demoCommandPending || recordingStatus.importingTranscript) throw new Error('Please finish choosing the transcript first.');
     let allowed = true;
     if (process.platform === 'darwin') allowed = await systemPreferences.askForMediaAccess('microphone');
@@ -531,19 +613,19 @@ function registerIPC() {
     return allowed;
   });
   handle('pip:begin-system-capture', 'panel', () => {
-    if (backendConnectionMutation || recordingStatus.connectingBackend) throw new Error('Please wait for the backend connection to finish.');
+    if (backendAuthChanging()) throw new Error('Please wait for the backend connection to finish.');
     systemCaptureError = ''; captureGrantUntil = Date.now() + 30000; return true;
   });
   handle('pip:system-capture-error', 'panel', () => systemCaptureError);
   handle('pip:transcribe', 'panel', async (value) => {
-    if (backendConnectionMutation || recordingStatus.connectingBackend) throw new Error('Please wait for the backend connection to finish.');
+    if (backendAuthChanging()) throw new Error('Please wait for the backend connection to finish.');
     if (!value || value.mimeType !== 'audio/wav') throw new Error('Only WAV audio can be transcribed.');
     audioBytes(value.audio);
     if (value.language != null && (typeof value.language !== 'string' || !/^[a-z]{2,3}(?:-[A-Za-z]{2,4})?$/.test(value.language))) throw new Error('Choose a valid transcription language.');
     if (activeTranscriptions >= 2) throw new Error('Two transcription requests are already running. Try again after they finish.');
     activeTranscriptions += 1;
     try {
-      return await (await backendClient()).transcribe({ audio: value.audio, mimeType: value.mimeType, language: value.language });
+      return await runBackendRequest('transcribe', { audio: value.audio, mimeType: value.mimeType, language: value.language });
     } finally { activeTranscriptions -= 1; }
   });
   handle('pip:analyze', 'panel', async (value) => {
@@ -551,11 +633,11 @@ function registerIPC() {
     const { analyzeTranscript, validateTranscript } = await import('../extension/lib/analyzer.mjs');
     const transcript = validateTranscript(value.transcript);
     if (value.mode === 'demo') return analyzeTranscript(transcript);
-    if (backendConnectionMutation || recordingStatus.connectingBackend) throw new Error('Please wait for the backend connection to finish.');
+    if (backendAuthChanging()) throw new Error('Please wait for the backend connection to finish.');
     if (analysisRunning) throw new Error('An analysis is already running.');
     analysisRunning = true;
     try {
-      return await (await backendClient()).analyze({ transcript });
+      return await runBackendRequest('analyze', { transcript });
     } finally { analysisRunning = false; }
   });
   handle('pip:save-text', 'panel', async (value) => {
@@ -581,6 +663,7 @@ else {
   app.on('activate', openPanel);
   app.on('window-all-closed', () => { if (quitApproved) app.quit(); });
   app.whenReady().then(async () => {
+    await loadBackendAuthMode();
     await loadBackendConnection();
     createWindows(); configurePermissions(); registerIPC();
     const trayImage = nativeImage.createFromPath(path.join(ROOT, 'extension', 'icons', 'pip-32.png')).resize({ width: 18, height: 18 });

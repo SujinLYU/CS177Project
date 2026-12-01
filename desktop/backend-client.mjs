@@ -27,6 +27,11 @@ export function normalizeBackendConnection({ baseUrl = DEFAULT_BACKEND_URL, acce
 }
 
 const DIAGNOSTICS = {
+  google_auth_required: 'Sign in to Google again to use Pip AI.',
+  google_auth_unavailable: 'Google sign-in could not be verified right now. Please try again shortly.',
+  account_blocked: 'AI access for this Google account is unavailable. Contact the project owner.',
+  daily_quota: 'Pip has reached its daily AI allowance. Please try again tomorrow.',
+  service_quota: 'The project’s AI allowance has been reached. Ask the project owner to renew it.',
   invalid_access_code: 'Pip backend rejected the access code. Open Settings and reconnect.',
   not_configured: 'The backend owner needs to finish AI setup in the backend dashboard.',
   rate_limited: 'Pip backend is busy or its request limit was reached. Wait a moment and try again.',
@@ -102,15 +107,25 @@ function analysisResult(result, transcript) {
   return { title: result.title, summary: [...result.summary], decisions: [...result.decisions], actionItems, tasks, mode: 'ai' };
 }
 
-export function createBackendClient({ baseUrl, accessCode, fetchImpl = fetch } = {}) {
+export function createBackendClient({ baseUrl, accessCode, credentialProvider, fetchImpl = fetch } = {}) {
   const connection = normalizeBackendConnection({ baseUrl, accessCode });
-  if (!connection.accessCode) throw new Error('Connect Pip to a backend in Settings before using AI.');
+  const google = credentialProvider !== undefined;
+  if (google && (typeof credentialProvider !== 'function' || connection.baseUrl !== DEFAULT_BACKEND_URL)) throw new Error('Google sign-in can be used only with the built-in Pip backend.');
+  if (!google && !connection.accessCode) throw new Error('Connect Pip to Google before using AI.');
   async function request(route, { method = 'GET', body, contentType, language, timeout = 10000, maximum = 1048576 } = {}) {
+    let credential = connection.accessCode;
+    if (google) {
+      let value;
+      try { value = await credentialProvider(); }
+      catch { throw requestError(401, 'google_auth_required'); }
+      if (!value || typeof value.idToken !== 'string' || value.idToken.length > 16384 || !/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/u.test(value.idToken) || typeof value.accountEmail !== 'string' || !value.accountEmail || value.accountEmail.length > 320) throw requestError(401, 'google_auth_required');
+      credential = value.idToken;
+    }
     let response;
     try {
       response = await fetchImpl(`${connection.baseUrl}${route}`, {
         method, body,
-        headers: { Authorization: `Bearer ${connection.accessCode}`, Accept: 'application/json', ...(contentType ? { 'Content-Type': contentType } : {}), ...(language ? { 'X-Pip-Language': language } : {}) },
+        headers: { Authorization: `Bearer ${credential}`, ...(google ? { 'X-Pip-Auth': 'google' } : {}), Accept: 'application/json', ...(contentType ? { 'Content-Type': contentType } : {}), ...(language ? { 'X-Pip-Language': language } : {}) },
         signal: AbortSignal.timeout(timeout), redirect: 'error', credentials: 'omit', cache: 'no-store',
       });
     } catch (error) {
@@ -121,6 +136,7 @@ export function createBackendClient({ baseUrl, accessCode, fetchImpl = fetch } =
       let code;
       try { const payload = await boundedJSON(response, 8192); code = typeof payload?.code === 'string' && Object.hasOwn(DIAGNOSTICS, payload.code) ? payload.code : undefined; }
       catch { /* Never expose an arbitrary backend body or parsing error. */ }
+      if (google && response.status === 401) code = 'google_auth_required';
       throw requestError(response.status, code);
     }
     try { return await boundedJSON(response, maximum); }
@@ -137,13 +153,13 @@ export function createBackendClient({ baseUrl, accessCode, fetchImpl = fetch } =
     },
     async analyze({ transcript } = {}) {
       const cleanTranscript = validateTranscript(transcript);
-      const result = await request('/v1/analyze', { method: 'POST', body: JSON.stringify({ transcript: cleanTranscript }), contentType: 'application/json', timeout: 55000 });
+      const result = await request('/v1/analyze', { method: 'POST', body: JSON.stringify({ transcript: cleanTranscript }), contentType: 'application/json', timeout: 90000 });
       return analysisResult(result, cleanTranscript);
     },
     async transcribe({ audio, mimeType = 'audio/wav', language } = {}) {
       validateAudio(audio, mimeType);
       if (language != null && (typeof language !== 'string' || !/^[a-z]{2,3}$/u.test(language))) throw new Error('Choose a two-letter language code or automatic language detection.');
-      const result = await request('/v1/transcribe', { method: 'POST', body: audio, contentType: 'application/octet-stream', language, timeout: 70000, maximum: 500000 });
+      const result = await request('/v1/transcribe', { method: 'POST', body: audio, contentType: 'application/octet-stream', language, timeout: 105000, maximum: 500000 });
       if (!object(result) || typeof result.text !== 'string' || result.text.length > 100000) throw invalidResponse();
       return { text: result.text.trim() };
     },

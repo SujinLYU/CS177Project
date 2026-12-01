@@ -111,3 +111,11 @@ npm run desktop:package
 2026-11-30，在当前 Mac 的打包版中，经用户授权运行本地五秒测试：实际麦克风检测到信号；用独立进程播放生成的测试音时，系统声音也显示 Detected，未再出现 Invalid capture constraints。测试没有保存、上传或转写音频，原会议记录保留。此结果验证当前机器上的双路音频输入，不代表其他电脑的权限或付费 AI 转写已验证；真实语音识别仍需单独测试。
 
 电脑声音的安静状态现在显示为中性提示，不据此断定权限缺失；收到系统声音或停止采集后清除提示。API 错误按 HTTP 状态与允许的错误码区分身份验证、访问权限、额度和速率限制，不显示提供方原始错误内容。
+
+## Cross-platform release packages
+
+Run npm run desktop:package:all on macOS to produce Mac Universal, Windows x64/ARM64, and Linux x64/ARM64 packages in dist/releases. Individual builds accept --platform=darwin|win32|linux and --arch=x64|arm64|universal (universal is Mac only).
+
+Mac Universal includes Intel and Apple Silicon. Fully extract Windows ZIPs before running Pip.exe; keep the supporting files beside it. Linux needs a working desktop keyring; Pip refuses plaintext credential storage. Linux system audio has not been validated; use transcript import for demos.
+
+Only Apple Silicon Mac has runtime validation here. Intel Mac, Windows and Linux require testing on their respective machines for Google login, audio and task execution. Mac uses ad-hoc signing; Windows is unsigned. These desktop packages do not cover phones, ChromeOS or all old OS versions. Built-in Google registration and backend configuration are shared; personal credentials are excluded.

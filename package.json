@@ -15,7 +15,8 @@
     "google:configure": "node scripts/configure-google.mjs",
     "test": "node --test",
     "desktop": "node scripts/run-desktop.mjs",
-    "desktop:package": "node scripts/package-desktop.mjs"
+    "desktop:package": "node scripts/package-desktop.mjs",
+    "desktop:package:all": "node scripts/package-all.mjs"
   },
   "engines": {
     "node": ">=22.12.0"

@@ -3,6 +3,7 @@ import { approveTask, simulateApprovedTask, getTaskAction, dismissTask } from '.
 import { MAX_TRANSCRIPT_LENGTH } from '../extension/lib/analyzer.mjs';
 import { createMeeting, loadMeetings, saveMeetings, mergeAnalysis } from './meeting-store.mjs';
 import { createAnalysisQueue } from './live-analysis.mjs';
+import { draftToGoogleEmail, draftToGoogleCalendar, toRfc3339Local, validateGoogleEmail, validateGoogleCalendarEvent } from './google-actions.mjs';
 
 const $ = (selector) => document.querySelector(selector);
 const escapeHTML = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -25,6 +26,12 @@ let importingTranscript = false;
 let backendConnecting = false;
 let backendFormInitialized = false;
 let configRequestVersion = 0;
+let googleStatus = { configured: false, connected: false, connecting: false, email: '', capabilities: { sendEmail: false, addCalendarEvent: false } };
+let googleConnectionBusy = false;
+let googleConnectionVersion = 0;
+let googleConnectionError = '';
+let googleExecuting = false;
+const googleRequests = new Set();
 let warningText = '';
 let storageError = '';
 const sessions = new Map();
@@ -62,6 +69,7 @@ function persist() {
   catch { storageError = 'Storage is full or unavailable. Export your transcript to keep it.'; }
   $('#save-state').textContent = storageError ? 'Not saved' : 'Saved on this device';
   $('#history-status').textContent = storageError || 'Stored on this device';
+  return !storageError;
 }
 function touch(meeting) { meeting.updatedAt = new Date().toISOString(); }
 function notifyPet() {
@@ -81,7 +89,7 @@ function renderHistory() {
     const group = day !== previousDate ? `<div class="history-group">${escapeHTML(day)}</div>` : '';
     previousDate = day;
     const tasks = meeting.analysis?.tasks || [];
-    const completed = tasks.filter((task) => task.result?.kind === 'simulated-action').length;
+    const completed = tasks.filter((task) => ['simulated-action', 'google-action'].includes(task.result?.kind)).length;
     const live = meeting.id === recordingId && isCapturing();
     return `${group}<button class="meeting-row${meeting.id === selectedId ? ' active' : ''}${live ? ' is-recording' : ''}" data-meeting-id="${escapeHTML(meeting.id)}" aria-current="${meeting.id === selectedId ? 'true' : 'false'}"><span class="meeting-row-title">${escapeHTML(meeting.title || 'Untitled meeting')}</span><span class="meeting-row-meta">${live ? '● Recording' : escapeHTML(timeLabel(meeting.createdAt))}${tasks.length ? ` · ${completed}/${tasks.length} done` : meeting.duration ? ` · ${formatTime(meeting.duration)}` : ''}</span></button>`;
   }).join('');
@@ -141,7 +149,7 @@ function updateUI() {
   $('#audio-note').textContent = session?.chunks.length ? 'Audio is in memory. Save audio before quitting to keep it.' : meeting.sourceFile ? 'Imported transcript and actions are saved on this device. No recording needed.' : meeting.segmentCount ? 'Transcript restored. Audio from earlier app sessions is not retained.' : 'Transcripts and actions are saved here automatically.';
   if ($('#recording-strip')) $('#recording-strip').hidden = !live && !pending;
   if ($('#live-activity')) $('#live-activity').hidden = !live && !pending;
-  renderAudioTest(); renderTasks(); notifyPet();
+  renderAudioTest(); renderTasks(); renderGoogleSettings(); notifyPet();
 }
 function renderAll() { renderHistory(); updateUI(); }
 function switchTab(name) {
@@ -373,6 +381,7 @@ async function changeBackend(disconnect = false) {
 }
 
 function openSettings() {
+  void refreshGoogleStatus();
   if (!$('#settings-dialog').open) $('#settings-dialog').showModal();
   if (!backendConnecting) void refreshConfig().catch((error) => { $('#backend-connection-status').textContent = cleanError(error); $('#backend-connection-status').classList.add('error-text'); });
 }
@@ -437,11 +446,199 @@ async function testAudio() {
   }
 }
 
+const isGoogleTask = (task) => ['email', 'schedule'].includes(task?.type);
+const actionComplete = (task) => ['simulated-action', 'google-action'].includes(task?.result?.kind);
+const systemTimeZone = () => Intl.DateTimeFormat().resolvedOptions().timeZone;
+const sameAccount = (left, right) => Boolean(left && right && left.toLowerCase() === right.toLowerCase());
+const googlePayloadSignature = (payload) => JSON.stringify(Object.keys(payload || {}).sort().map((key) => [key, payload[key]]));
+function googleConnectionCopy() {
+  if (googleConnectionError) return googleConnectionError;
+  if (googleConnectionBusy || googleStatus.connecting) return 'Finish connecting in your browser, or cancel here.';
+  if (!googleStatus.configured) return 'Google connection is not enabled in this build yet.';
+  return googleStatus.connected ? `Connected as ${googleStatus.email}` : 'Connect Google to send email and add calendar events after review.';
+}
+function renderGoogleSettings() {
+  $('#google-connection-status').textContent = googleConnectionCopy() + (googleStatus.connected && !googleConnectionBusy && !googleStatus.connecting && !googleConnectionError ? '. This account is used for all meetings and tasks.' : '');
+  $('#google-connection-status').classList.toggle('error-text', Boolean(googleConnectionError));
+  $('#connect-google').hidden = googleConnectionBusy || googleStatus.connecting;
+  $('#connect-google').textContent = googleStatus.connected ? 'Reconnect Google' : 'Connect Google';
+  $('#connect-google').disabled = !googleStatus.configured || googleExecuting;
+  $('#cancel-google').hidden = !(googleConnectionBusy || googleStatus.connecting);
+  $('#disconnect-google').hidden = !googleStatus.connected || googleConnectionBusy;
+  $('#disconnect-google').disabled = googleExecuting;
+}
+function applyGoogleStatus(value) {
+  googleStatus = { configured: Boolean(value?.configured), connected: Boolean(value?.connected), connecting: Boolean(value?.connecting), email: typeof value?.email === 'string' ? value.email : '', capabilities: { sendEmail: Boolean(value?.capabilities?.sendEmail), addCalendarEvent: Boolean(value?.capabilities?.addCalendarEvent) } };
+  renderGoogleSettings();
+}
+function refreshOpenGoogleReview() {
+  const { task } = reviewTask();
+  if ($('#review-dialog').open && isGoogleTask(task) && !actionComplete(task)) openReview(task.id);
+}
+async function refreshGoogleStatus({ review = true } = {}) {
+  if (!bridge?.getGoogleStatus || googleConnectionBusy) { renderGoogleSettings(); return; }
+  const version = googleConnectionVersion;
+  try {
+    const value = await bridge.getGoogleStatus();
+    if (version !== googleConnectionVersion) return;
+    // A status read can succeed while OAuth itself failed. Keep that failure
+    // visible until a connection succeeds or the user starts/cancels an attempt.
+    if (value?.connected) googleConnectionError = '';
+    applyGoogleStatus(value);
+  } catch (error) {
+    if (version !== googleConnectionVersion) return;
+    googleConnectionError ||= cleanError(error); renderGoogleSettings();
+  }
+  if (review) refreshOpenGoogleReview();
+}
+async function changeGoogleConnection(action) {
+  if (googleExecuting || (googleConnectionBusy && action !== 'cancel')) return;
+  const method = { connect: 'connectGoogle', cancel: 'cancelGoogleConnect', disconnect: 'disconnectGoogle' }[action];
+  if (!bridge?.[method]) return;
+  const version = ++googleConnectionVersion;
+  googleConnectionBusy = action !== 'cancel';
+  googleConnectionError = '';
+  googleStatus.connecting = action === 'connect';
+  renderGoogleSettings(); refreshOpenGoogleReview();
+  try {
+    const value = await bridge[method]();
+    if (version !== googleConnectionVersion) return;
+    applyGoogleStatus(value);
+  } catch (error) {
+    if (version !== googleConnectionVersion) return;
+    googleConnectionError = cleanError(error);
+  } finally {
+    if (version === googleConnectionVersion) {
+      googleConnectionBusy = false; googleStatus.connecting = false;
+      renderGoogleSettings(); refreshOpenGoogleReview();
+    }
+  }
+}
+function ensureGoogleForm(task) {
+  if (!task.googleAction) {
+    const prepared = task.type === 'email' ? draftToGoogleEmail(task.draft) : draftToGoogleCalendar(task.draft);
+    task.googleAction = { state: 'draft', form: task.type === 'email'
+      ? { accountEmail: googleStatus.connected ? googleStatus.email : '', to: prepared.to.join(', '), subject: prepared.subject, body: prepared.body }
+      : { accountEmail: googleStatus.connected ? googleStatus.email : '', title: prepared.title, description: prepared.description, startLocal: '', endLocal: '', timeZone: systemTimeZone() } };
+  }
+  if (!task.googleAction.form.accountEmail && !task.googleAction.requestId && googleStatus.connected) task.googleAction.form.accountEmail = googleStatus.email;
+  return task.googleAction;
+}
+function googleDraftText(task) {
+  if (task.result?.kind === 'google-action') return task.result.text;
+  const form = task.googleAction?.form;
+  if (!form) return task.draft;
+  return task.type === 'email'
+    ? `From: ${form.accountEmail}\nTo: ${form.to}\nSubject: ${form.subject}\n\n${form.body}`
+    : `Title: ${form.title}\nStart: ${form.startLocal || '[Choose a date and time]'}\nEnd: ${form.endLocal || '[Choose a date and time]'}\nTime zone: ${form.timeZone}\nCalendar: ${form.accountEmail} (primary)\n\n${form.description}`;
+}
+function googleReviewContent(task) {
+  const action = ensureGoogleForm(task);
+  const form = action.form;
+  const unknown = action.state === 'delivery_unknown';
+  const sending = googleRequests.has(action.requestId);
+  const locked = unknown || sending || googleExecuting;
+  const connected = googleStatus.connected && sameAccount(form.accountEmail, googleStatus.email);
+  const allowed = task.type === 'email' ? googleStatus.capabilities.sendEmail : googleStatus.capabilities.addCalendarEvent;
+  const accountChanged = googleStatus.connected && form.accountEmail && !connected;
+  const zoneChanged = task.type === 'schedule' && form.timeZone !== systemTimeZone();
+  const disabled = locked ? ' disabled' : '';
+  const accountControl = googleConnectionBusy || googleStatus.connecting ? '<button class="text-button" data-google-connection="cancel">Cancel connection</button>' : !googleStatus.connected ? `<button class="button secondary" data-google-connection="connect"${!googleStatus.configured || googleExecuting ? ' disabled' : ''}>Connect Google</button>` : accountChanged && !unknown && !sending ? '<button class="text-button" id="use-google-account">Use this account</button>' : '';
+  const account = `<div class="google-account"><p><strong>${escapeHTML(googleConnectionCopy())}</strong></p>${accountChanged ? `<p>This draft was reviewed for ${escapeHTML(form.accountEmail)}. ${unknown ? 'Reconnect that account to check this request.' : 'Choose the connected account and review the details again.'}</p>` : connected ? `<p>${task.type === 'email' ? 'From' : 'Primary calendar'}: ${escapeHTML(form.accountEmail)}</p>` : ''}${accountControl ? `<div class="connection-actions">${accountControl}</div>` : ''}</div>`;
+  const fields = task.type === 'email'
+    ? `<label class="field-label" for="google-to">To</label><input class="connection-input" id="google-to" data-google-field="to" type="text" maxlength="5200" placeholder="name@example.com, another@example.com" value="${escapeHTML(form.to)}"${disabled}><label class="field-label" for="google-subject">Subject</label><input class="connection-input" id="google-subject" data-google-field="subject" type="text" maxlength="200" value="${escapeHTML(form.subject)}"${disabled}><label class="field-label" for="google-body">Message</label><textarea id="google-body" data-google-field="body" rows="8" maxlength="20000"${disabled}>${escapeHTML(form.body)}</textarea>`
+    : `<label class="field-label" for="google-title-field">Title</label><input class="connection-input" id="google-title-field" data-google-field="title" type="text" maxlength="200" value="${escapeHTML(form.title)}"${disabled}><div class="google-time-grid"><label class="field-label" for="google-start">Start<input class="connection-input" id="google-start" data-google-field="startLocal" type="datetime-local" value="${escapeHTML(form.startLocal)}"${disabled}></label><label class="field-label" for="google-end">End<input class="connection-input" id="google-end" data-google-field="endLocal" type="datetime-local" value="${escapeHTML(form.endLocal)}"${disabled}></label></div><label class="field-label" for="google-timezone">Time zone · this computer</label><input class="connection-input" id="google-timezone" value="${escapeHTML(form.timeZone)}" readonly>${zoneChanged && !locked ? `<p class="notice warning">Your computer now uses ${escapeHTML(systemTimeZone())}. Review these times before changing the zone.</p><button class="text-button" id="use-current-timezone">Use current time zone</button>` : ''}<label class="field-label" for="google-description">Description</label><textarea id="google-description" data-google-field="description" rows="4" maxlength="20000"${disabled}>${escapeHTML(form.description)}</textarea>`;
+  const canCheckCalendar = unknown && task.type === 'schedule' && action.payload && connected && allowed && !googleExecuting && !googleConnectionBusy;
+  const canSubmit = !locked && connected && allowed && !zoneChanged && !googleConnectionBusy && !googleStatus.connecting;
+  const unknownGuidance = task.type === 'email' ? 'Delivery is not confirmed. Check Sent in Gmail. Pip will not send this email again automatically.' : 'The event is not confirmed. Check Calendar looks for this event and adds the reviewed event only if it is absent, using this same request.';
+  const message = unknown ? [action.error?.message, unknownGuidance].filter(Boolean).join(' ') : action.error?.message || (connected && !allowed ? 'Reconnect Google and allow this action to continue.' : '');
+  return `${account}<div class="google-form">${fields}</div><div class="review-tools"><button class="text-button" id="copy-draft">Copy</button><button class="text-button" id="export-draft">Save .txt</button></div><p class="google-action-note">${task.type === 'email' ? 'Send email sends this message to the listed addresses from the account above.' : 'Add to Google Calendar creates this event in the primary calendar above. No invitations are sent.'}</p><div class="notice ${unknown ? 'warning' : 'error'}" id="review-error" role="alert"${message ? '' : ' hidden'}>${escapeHTML(message)}</div><div class="dialog-actions"><button class="text-button" id="dismiss-task"${locked ? ' disabled' : ''}>Dismiss</button>${unknown ? task.type === 'schedule' ? `<button class="button primary" id="check-calendar"${canCheckCalendar ? '' : ' disabled'}>Check Calendar</button>` : '<span class="small-note">Check Gmail Sent before taking another action.</span>' : `<button class="button primary" id="execute-google"${canSubmit ? '' : ' disabled'}>${sending ? task.type === 'email' ? 'Sending…' : 'Adding…' : task.type === 'email' ? 'Send email' : 'Add to Google Calendar'}</button>`}</div>`;
+}
+function showReviewError(message) {
+  const error = $('#review-error'); if (error) { error.textContent = message; error.hidden = false; }
+}
+async function executeGoogleAction({ checkCalendar = false } = {}) {
+  const review = currentReview && { ...currentReview };
+  const { meeting, task } = reviewTask();
+  if (!task || !isGoogleTask(task) || actionComplete(task) || googleExecuting || googleConnectionBusy) return;
+  const action = ensureGoogleForm(task);
+  if (action.state === 'delivery_unknown' && !(checkCalendar && task.type === 'schedule')) return;
+  saveReviewEdits();
+  const reviewedForm = { ...action.form };
+  googleExecuting = true; renderGoogleSettings(); openReview(task.id);
+  let request;
+  let activeRequestId;
+  try {
+    const current = await bridge.getGoogleStatus(); applyGoogleStatus(current);
+    if (!googleStatus.connected || !sameAccount(reviewedForm.accountEmail, googleStatus.email)) throw new Error('The Google account changed. Review the connected account before continuing.');
+    if (!(task.type === 'email' ? googleStatus.capabilities.sendEmail : googleStatus.capabilities.addCalendarEvent)) throw new Error('Reconnect Google and allow this action to continue.');
+    if (checkCalendar) {
+      if (!action.requestId || !action.payload) throw new Error('This request cannot be checked automatically. Check Google Calendar directly.');
+      request = validateGoogleCalendarEvent({ ...action.payload, requestId: action.requestId });
+    } else {
+      const form = reviewedForm;
+      const proposedId = action.requestId || crypto.randomUUID();
+      if (task.type === 'email') request = validateGoogleEmail({ requestId: proposedId, accountEmail: form.accountEmail, to: form.to.split(/[;,\n]/u).map((value) => value.trim()).filter(Boolean), subject: form.subject, body: form.body });
+      else {
+        if (form.timeZone !== systemTimeZone()) throw new Error('Your computer’s time zone changed. Review the event times and time zone.');
+        request = validateGoogleCalendarEvent({ requestId: proposedId, accountEmail: form.accountEmail, title: form.title, description: form.description, start: toRfc3339Local(form.startLocal), end: toRfc3339Local(form.endLocal), timeZone: form.timeZone });
+      }
+      const { requestId: ignored, ...content } = request;
+      if (action.requestId && googlePayloadSignature(action.payload) !== googlePayloadSignature(content)) request.requestId = crypto.randomUUID();
+    }
+    const { requestId, ...payload } = request;
+    const currentMeeting = meetings.find((item) => item.id === review.meetingId);
+    const currentTask = currentMeeting?.analysis?.tasks.find((item) => item.id === review.taskId);
+    if (!currentTask || actionComplete(currentTask)) throw new Error('This action changed. Open it again to review.');
+    const previous = currentTask.googleAction;
+    currentTask.googleAction = { ...action, form: reviewedForm, requestId, payload, accountEmail: request.accountEmail, state: 'sending', startedAt: new Date().toISOString() };
+    delete currentTask.googleAction.error;
+    touch(currentMeeting);
+    if (!persist()) { currentTask.googleAction = previous; throw new Error('Pip could not save this request. Free some storage before sending; nothing was submitted.'); }
+    activeRequestId = requestId;
+    googleRequests.add(requestId);
+    if (currentReview?.meetingId === review.meetingId && currentReview?.taskId === review.taskId) openReview(task.id);
+    let result;
+    try { result = await (task.type === 'email' ? bridge.sendGoogleEmail(request) : bridge.addGoogleCalendarEvent(request)); }
+    catch { result = { ok: false, error: { code: task.type === 'email' ? 'delivery_unknown' : 'calendar_unknown', message: 'The connection ended before Pip could confirm the result.' } }; }
+    const targetMeeting = meetings.find((item) => item.id === review.meetingId);
+    const target = targetMeeting?.analysis?.tasks.find((item) => item.id === review.taskId);
+    if (!target || target.googleAction?.requestId !== requestId) return;
+    if (result?.ok === true && result.status === 'completed' && result.requestId === requestId && sameAccount(result.accountEmail, request.accountEmail) && typeof result.providerId === 'string' && result.providerId) {
+      const receipt = { requestId, providerId: result.providerId, accountEmail: request.accountEmail, ...(typeof result.url === 'string' ? { url: result.url } : {}) };
+      target.googleAction.state = 'completed'; target.googleAction.receipt = receipt;
+      target.status = 'completed'; target.completedAt = new Date().toISOString(); target.approvedAt = target.googleAction.startedAt;
+      target.result = { kind: 'google-action', action: target.type === 'email' ? 'send-email' : 'add-calendar-event', text: googleDraftText(target), ...receipt };
+      target.approvedDraft = target.result.text;
+      toast(target.type === 'email' ? 'Email sent.' : 'Added to Google Calendar.');
+    } else {
+      const failure = result?.ok === false && result.error && typeof result.error.code === 'string' ? result.error : { code: task.type === 'email' ? 'delivery_unknown' : 'calendar_unknown', message: 'Pip could not confirm the result. Check your Google account before trying another action.' };
+      // A failed lookup cannot establish whether the earlier calendar insert
+      // succeeded. Keep the exact request locked until Google confirms it.
+      target.googleAction.state = checkCalendar || ['delivery_unknown', 'calendar_unknown'].includes(failure.code) ? 'delivery_unknown' : 'failed';
+      target.googleAction.error = { code: failure.code, message: typeof failure.message === 'string' ? failure.message : 'The action could not be completed.' };
+    }
+    touch(targetMeeting);
+    if (!persist() && target.googleAction.state === 'completed') toast('Completed, but the receipt could not be saved. Do not repeat this action.');
+  } catch (error) {
+    if (currentReview?.meetingId === review?.meetingId && currentReview?.taskId === review?.taskId) showReviewError(cleanError(error));
+    else toast(cleanError(error));
+  } finally {
+    if (activeRequestId) googleRequests.delete(activeRequestId);
+    googleExecuting = false; renderAll();
+    if (currentReview?.meetingId === review?.meetingId && currentReview?.taskId === review?.taskId && activeRequestId) openReview(review.taskId);
+    else if (currentReview?.meetingId === review?.meetingId && currentReview?.taskId === review?.taskId) {
+      const message = $('#review-error')?.textContent;
+      openReview(review.taskId); if (message) showReviewError(message);
+    } else refreshOpenGoogleReview();
+  }
+}
+
 function renderTasks() {
   const meeting = selectedMeeting();
   const analysis = meeting.analysis;
   const tasks = analysis?.tasks || [];
-  const completed = tasks.filter((task) => task.result?.kind === 'simulated-action').length;
+  const completed = tasks.filter(actionComplete).length;
   const working = analysisQueue.has(meeting.id);
   const live = meeting.id === recordingId && isCapturing();
   const error = analysisErrors.get(meeting.id);
@@ -455,8 +652,8 @@ function renderTasks() {
   $('#meeting-summary').innerHTML = analysis?.summary.length ? `<details class="meeting-recap"><summary>Meeting recap</summary><ul>${analysis.summary.map((line) => `<li>${escapeHTML(line)}</li>`).join('')}</ul>${analysis.actionItems.length ? `<p class="field-label">For your judgment</p><ul>${analysis.actionItems.map((item) => `<li>${escapeHTML(item.title)}</li>`).join('')}</ul>` : ''}</details>` : '';
   // Keep existing cards when content is unchanged; incoming items animate once.
   const content = tasks.length ? tasks.map((task) => {
-    const done = task.result?.kind === 'simulated-action';
-    const status = done ? getTaskAction(task).completedLabel : task.status === 'completed' ? 'Draft ready' : task.status === 'dismissed' ? 'Dismissed' : 'To review';
+    const done = actionComplete(task);
+    const status = task.result?.kind === 'google-action' ? task.type === 'email' ? 'Email sent' : 'Added to Google Calendar' : done ? getTaskAction(task).completedLabel : task.googleAction?.state === 'sending' ? 'Submitting…' : task.googleAction?.state === 'delivery_unknown' ? 'Check Google · result not confirmed' : task.googleAction?.state === 'failed' ? 'Needs attention' : task.status === 'completed' ? 'Draft ready' : task.status === 'dismissed' ? 'Dismissed' : 'To review';
     return `<article class="task-card${done ? ' task-done' : ''}${task.status === 'dismissed' ? ' task-dismissed' : ''}"><span class="task-marker" aria-hidden="true">${done ? '✓' : task.status === 'dismissed' ? '−' : '○'}</span><div class="task-card-content"><span class="task-type">${escapeHTML(task.type)}</span><h3>${escapeHTML(task.title)}</h3><p>${escapeHTML(task.description)}</p><small>${escapeHTML(task.owner)} · ${escapeHTML(status)}</small></div><button class="button secondary" data-task-id="${escapeHTML(task.id)}">${done ? 'View' : task.status === 'dismissed' ? 'Restore' : 'Review'}<span aria-hidden="true"> ↗</span></button></article>`;
   }).join('') : `<div class="empty"><span class="empty-symbol" aria-hidden="true">${live || working ? '◌' : '✓'}</span><p>${working && meeting.sourceFile ? 'Preparing your follow-ups.' : live || working ? 'Listening for the little things.' : 'A little less to keep in your head.'}</p><small>${working && meeting.sourceFile ? 'Your transcript is being analyzed. Action items will appear here.' : live || working ? 'Follow-ups will arrive after each transcript segment.' : meeting.sourceFile ? 'Review the imported transcript, then refresh actions if you make changes.' : 'Record a meeting or refresh actions from your transcript.'}</small></div>`;
   if ($('#task-list').innerHTML !== content) $('#task-list').innerHTML = content;
@@ -468,7 +665,21 @@ function reviewTask() {
 function saveReviewEdits() {
   const { meeting, task } = reviewTask();
   const editor = $('#draft-editor');
-  if (!meeting || !task || !editor || task.result?.kind === 'simulated-action' || task.status === 'dismissed') return;
+  if (!meeting || !task || actionComplete(task) || task.status === 'dismissed') return;
+  if (isGoogleTask(task)) {
+    const action = task.googleAction;
+    if (!action || googleExecuting || action.state === 'delivery_unknown' || action.state === 'sending') return;
+    let changed = false;
+    for (const field of $('#review-content').querySelectorAll('[data-google-field]')) {
+      if (action.form[field.dataset.googleField] !== field.value) { action.form[field.dataset.googleField] = field.value; changed = true; }
+    }
+    if (changed) {
+      touch(meeting); persist();
+      if (!action.error && $('#review-error')) $('#review-error').hidden = true;
+    }
+    return;
+  }
+  if (!editor) return;
   if (task.draft !== editor.value) { task.draft = editor.value; task.draftEdited = true; touch(meeting); persist(); }
 }
 function openReview(id) {
@@ -479,7 +690,14 @@ function openReview(id) {
   currentReview = { meetingId: meeting.id, taskId: id };
   const action = getTaskAction(task);
   const done = task.result?.kind === 'simulated-action';
+  if (task.result?.kind === 'google-action') {
+    $('#review-content').innerHTML = `<div class="dialog-header"><div><span class="prototype-badge">${escapeHTML(task.type)} · completed</span><h2 id="review-title">${escapeHTML(task.title)}</h2></div><button class="icon-button close-dialog" aria-label="Close">×</button></div><div class="action-result" role="status"><strong>✓ ${task.type === 'email' ? 'Email sent' : 'Added to Google Calendar'}</strong><p>${escapeHTML(task.result.accountEmail)}</p></div><pre class="draft-output">${escapeHTML(task.result.text)}</pre><p class="google-receipt">Confirmed by Google · ${escapeHTML(task.result.providerId)}</p><div class="dialog-actions"><button class="button secondary" id="export-draft">Save .txt</button><button class="button primary" id="copy-draft">Copy</button></div>`;
+  } else if (isGoogleTask(task) && !done) {
+    $('#review-content').innerHTML = `<div class="dialog-header"><div><span class="prototype-badge">${escapeHTML(task.type)} · Google</span><h2 id="review-title">${escapeHTML(task.title)}</h2></div><button class="icon-button close-dialog" aria-label="Close">×</button></div><p class="field-label">From the conversation</p><blockquote class="source-quote">${escapeHTML(task.evidence)}</blockquote>${googleReviewContent(task)}`;
+    persist();
+  } else {
   $('#review-content').innerHTML = `<div class="dialog-header"><div><span class="prototype-badge">${escapeHTML(task.type)} · demo</span><h2 id="review-title">${escapeHTML(task.title)}</h2></div><button class="icon-button close-dialog" aria-label="Close">×</button></div><p class="field-label">From the conversation</p><blockquote class="source-quote">${escapeHTML(task.evidence)}</blockquote>${done ? `<div class="action-result" role="status"><strong>✓ ${escapeHTML(action.completedLabel)}</strong><p>${escapeHTML(action.toast)}</p></div><pre class="draft-output">${escapeHTML(task.result.text)}</pre><div class="dialog-actions"><button class="button secondary" id="export-draft">Save .txt</button><button class="button primary" id="copy-draft">Copy</button></div>` : `<label class="field-label" for="draft-editor">${escapeHTML(action.draftLabel)}</label><textarea id="draft-editor" rows="10" maxlength="20000">${escapeHTML(task.draft)}</textarea><div class="review-tools"><button class="text-button" id="copy-draft">Copy</button><button class="text-button" id="export-draft">Save .txt</button></div><p class="prototype-note">Demo action · nothing is sent or changed in another app.</p><div class="notice error" id="review-error" role="alert" hidden></div><div class="dialog-actions"><button class="text-button" id="dismiss-task">Dismiss</button><button class="button primary" id="approve-task">${escapeHTML(action.label)} ↗</button></div>`}`;
+  }
   if (!$('#review-dialog').open) $('#review-dialog').showModal();
 }
 $('#start-recording').addEventListener('click', () => void startRecording());
@@ -494,6 +712,9 @@ document.addEventListener('click', (event) => { if (event.target.closest('.close
 $('#settings-button').addEventListener('click', openSettings);
 $('#backend-connection-form').addEventListener('submit', (event) => { event.preventDefault(); void changeBackend(); });
 $('#disconnect-backend').addEventListener('click', () => void changeBackend(true));
+$('#connect-google').addEventListener('click', () => void changeGoogleConnection('connect'));
+$('#cancel-google').addEventListener('click', () => void changeGoogleConnection('cancel'));
+$('#disconnect-google').addEventListener('click', () => void changeGoogleConnection('disconnect'));
 $('#config-banner').addEventListener('click', (event) => { if (event.target.closest('button')) openSettings(); });
 $('#test-audio').addEventListener('click', () => void testAudio());
 $('#audio-source').addEventListener('change', renderAudioTest);
@@ -523,28 +744,38 @@ $('#find-tasks').addEventListener('click', () => {
   queueAnalysis(selectedMeeting(), { force: true, mode: $('#summary-mode').value });
 });
 $('#task-list').addEventListener('click', (event) => { const button = event.target.closest('[data-task-id]'); if (button) openReview(button.dataset.taskId); });
-$('#review-content').addEventListener('input', (event) => { if (event.target.id === 'draft-editor') saveReviewEdits(); });
+$('#review-content').addEventListener('input', (event) => { if (event.target.id === 'draft-editor' || event.target.dataset.googleField) saveReviewEdits(); });
 $('#review-content').addEventListener('click', async (event) => {
-  const button = event.target.closest('button'); if (!button) return;
+  const button = event.target.closest('button'); if (!button || button.disabled) return;
   const { meeting, task } = reviewTask(); if (!task) return;
   const index = meeting.analysis.tasks.indexOf(task);
-  if (button.id === 'approve-task') {
+  if (button.dataset.googleConnection) { void changeGoogleConnection(button.dataset.googleConnection); return; }
+  if (button.id === 'execute-google' || button.id === 'check-calendar') { await executeGoogleAction({ checkCalendar: button.id === 'check-calendar' }); return; }
+  if (button.id === 'use-google-account' || button.id === 'use-current-timezone') {
+    if (googleExecuting || ['sending', 'delivery_unknown', 'completed'].includes(task.googleAction?.state)) return;
+    saveReviewEdits();
+    if (button.id === 'use-google-account') task.googleAction.form.accountEmail = googleStatus.email;
+    else task.googleAction.form.timeZone = systemTimeZone();
+    touch(meeting); persist(); openReview(task.id); return;
+  }
+  if (button.id === 'approve-task' && !isGoogleTask(task)) {
     try {
       const editable = task.status === 'completed' && task.result?.kind !== 'simulated-action' ? { ...task, status: 'suggested' } : task;
       meeting.analysis.tasks[index] = simulateApprovedTask(approveTask(editable, $('#draft-editor').value));
       touch(meeting); persist(); renderAll(); openReview(task.id); toast(getTaskAction(task).toast);
     } catch (error) { $('#review-error').textContent = cleanError(error); $('#review-error').hidden = false; }
   } else if (button.id === 'dismiss-task') {
+    if (googleExecuting || ['sending', 'delivery_unknown'].includes(task.googleAction?.state)) return;
     meeting.analysis.tasks[index] = dismissTask({ ...task, status: 'suggested' }); touch(meeting); persist(); renderAll(); $('#review-dialog').close();
   } else if (button.id === 'export-draft') {
-    try { if ((await bridge.saveText({ text: $('#draft-editor')?.value ?? task.result.text, suggestedName: `pip-${task.type}.txt` })).saved) toast('Draft saved.'); }
+    try { if ((await bridge.saveText({ text: isGoogleTask(task) && task.result?.kind !== 'simulated-action' ? googleDraftText(task) : $('#draft-editor')?.value ?? task.result.text, suggestedName: `pip-${task.type}.txt` })).saved) toast('Draft saved.'); }
     catch (error) { toast(cleanError(error)); }
   } else if (button.id === 'copy-draft') {
-    try { await navigator.clipboard.writeText($('#draft-editor')?.value ?? task.result.text); toast('Copied.'); }
+    try { await navigator.clipboard.writeText(isGoogleTask(task) && task.result?.kind !== 'simulated-action' ? googleDraftText(task) : $('#draft-editor')?.value ?? task.result.text); toast('Copied.'); }
     catch { toast('Clipboard unavailable. Use Save .txt.'); }
   }
 });
-$('#review-dialog').addEventListener('close', () => { saveReviewEdits(); currentReview = null; });
+$('#review-dialog').addEventListener('close', () => { if ($('#review-dialog').open) return; saveReviewEdits(); currentReview = null; });
 bridge?.onRecordingCommand?.((action) => {
   if (action === 'start') void startRecording();
   else if (action === 'stop') void stopRecording();
@@ -561,4 +792,6 @@ window.addEventListener('beforeunload', () => {
 });
 try { await refreshConfig(); await bridge.panelReady?.(); }
 catch (error) { showError(cleanError(error)); }
+void refreshGoogleStatus();
+window.addEventListener('focus', () => { if (!googleExecuting) void refreshGoogleStatus(); });
 persist(); renderAll(); switchTab(activeTab);

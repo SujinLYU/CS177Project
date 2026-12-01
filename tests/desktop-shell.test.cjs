@@ -6,17 +6,21 @@ const vm = require('node:vm');
 
 const source = readFileSync(path.join(__dirname, '../desktop/main.cjs'), 'utf8');
 
-function shell({ platform = 'darwin', getSources = async () => [{ id: 'screen:1', name: 'Screen' }], getMediaAccessStatus = () => 'not-determined', chooseTranscript = async () => ({ canceled: true }), accessCode, encryptionAvailable = true, storageBackend = 'gnome_libsecret', fetchConfig = async () => ({ aiConfigured: true, analysisModel: 'gpt-4o-mini', transcriptionModel: 'gpt-transcribe' }) } = {}) {
+function shell({ platform = 'darwin', isPackaged = false, getSources = async () => [{ id: 'screen:1', name: 'Screen' }], getMediaAccessStatus = () => 'not-determined', chooseTranscript = async () => ({ canceled: true }), accessCode, encryptionAvailable = true, storageBackend = 'gnome_libsecret', fetchConfig = async () => ({ aiConfigured: true, analysisModel: 'gpt-4o-mini', transcriptionModel: 'gpt-transcribe' }), googleMethods = {} } = {}) {
   const handlers = new Map();
   const calls = [];
   const messages = [];
   const permissions = {};
   const files = new Map();
   const fileWrites = [];
+  const fileReads = [];
   const encryptedValues = new Map();
   const backendCalls = [];
+  const googleCalls = [];
+  const googleOptions = [];
+  const googleStoreOptions = [];
   const fileSystem = {
-    readFile: async (name) => { if (files.has(name)) return files.get(name); const error = new Error('Missing'); error.code = 'ENOENT'; throw error; },
+    readFile: async (name) => { fileReads.push(name); if (files.has(name)) return files.get(name); const error = new Error('Missing'); error.code = 'ENOENT'; throw error; },
     writeFile: async (name, value, options) => { files.set(name, value); fileWrites.push({ name, value, options }); },
     mkdir: async () => {},
     rename: async (from, to) => { files.set(to, files.get(from)); files.delete(from); },
@@ -24,7 +28,7 @@ function shell({ platform = 'darwin', getSources = async () => [{ id: 'screen:1'
   };
   const pending = new Promise(() => {});
   const electron = {
-    app: { setName() {}, isPackaged: false, getPath: () => '/tmp/pip-shell-test', getVersion: () => 'test', requestSingleInstanceLock: () => true, on() {}, whenReady: () => pending, quit: () => calls.push('quit') },
+    app: { setName() {}, isPackaged, getPath: () => '/tmp/pip-shell-test', getVersion: () => 'test', requestSingleInstanceLock: () => true, on() {}, whenReady: () => pending, quit: () => calls.push('quit') },
     BrowserWindow: class {},
     desktopCapturer: { getSources: async () => { calls.push('enumerate-screens'); return getSources(); } },
     dialog: {
@@ -32,6 +36,7 @@ function shell({ platform = 'darwin', getSources = async () => [{ id: 'screen:1'
       showOpenDialog: async (_window, options) => { calls.push('choose-transcript'); return chooseTranscript(options); },
     },
     ipcMain: { handle: (channel, fn) => handlers.set(channel, fn) },
+    shell: { openExternal: async (url) => { calls.push({ external: url }); } },
     safeStorage: {
       isEncryptionAvailable: () => encryptionAvailable,
       getSelectedStorageBackend: () => storageBackend,
@@ -60,6 +65,12 @@ function shell({ platform = 'darwin', getSources = async () => [{ id: 'screen:1'
         transcribe: async (value) => { backendCalls.push({ method: 'transcribe', connection, value }); return { text: 'Synthetic transcript' }; },
       }),
     }),
+    mockGoogleModules: async () => [{ createGoogleService: (options) => {
+      googleOptions.push(options);
+      const status = { configured: Boolean(options.clientId), connected: false, connecting: false, email: null, capabilities: { sendEmail: false, addCalendarEvent: false }, accessToken: 'must-not-reach-renderer' };
+      const methods = { getStatus: async () => status, connect: async () => status, cancelConnect: async () => status, disconnect: async () => status, ...googleMethods };
+      return Object.fromEntries(Object.entries(methods).map(([method, fn]) => [method, async (value) => { googleCalls.push({ method, value }); return fn(value); }]));
+    } }, { createGoogleStore: (options) => { googleStoreOptions.push(options); return { load: async () => null, save: async () => {} }; } }],
   });
   vm.runInContext(source, context);
   vm.runInContext(`
@@ -72,11 +83,12 @@ function shell({ platform = 'darwin', getSources = async () => [{ id: 'screen:1'
     petWindow = fakeWindow(PET_URL); panelWindow = fakeWindow(PANEL_URL);
     backendConnection = { ...backendConnection, accessCode: initialAccessCode };
     loadBackendModule = mockBackendModule;
+    loadGoogleModules = mockGoogleModules;
     registerIPC(); configurePermissions();
   `, context);
   const pet = vm.runInContext('({ sender: petWindow.webContents, senderFrame: petWindow.webContents.mainFrame })', context);
   const panel = vm.runInContext('({ sender: panelWindow.webContents, senderFrame: panelWindow.webContents.mainFrame })', context);
-  return { handlers, calls, messages, permissions, context, pet, panel, files, fileWrites, backendCalls };
+  return { handlers, calls, messages, permissions, context, pet, panel, files, fileWrites, fileReads, backendCalls, googleCalls, googleOptions, googleStoreOptions };
 }
 
 test('desktop startup does not ask for microphone or enumerate displays', () => {
@@ -437,4 +449,167 @@ test('a failed backend refresh keeps saved credentials while reporting connectio
   assert.match(config.backendError, /Network failure/);
   assert.doesNotMatch(config.backendError, /saved-private-code/);
   assert.equal(vm.runInContext('backendConnection.accessCode', context), 'saved-private-code');
+});
+
+test('Google IPC is restricted to the meeting main frame and never returns credentials', async () => {
+  const { handlers, panel, pet, googleCalls, googleStoreOptions } = shell();
+  for (const name of ['status', 'connect', 'cancel-connect', 'disconnect', 'send-email', 'add-calendar-event']) {
+    const action = handlers.get(`pip:google-${name}`);
+    for (const sender of [pet, { sender: panel.sender, senderFrame: { url: panel.senderFrame.url } }, { sender: {}, senderFrame: { url: 'https://example.com' } }]) await assert.rejects(action(sender, {}), /inside Pip/);
+  }
+  assert.equal(googleCalls.length, 0);
+  const status = await handlers.get('pip:google-status')(panel);
+  assert.deepEqual(JSON.parse(JSON.stringify(status)), { configured: false, connected: false, connecting: false, email: null, capabilities: { sendEmail: false, addCalendarEvent: false } });
+  assert.equal(googleStoreOptions[0].filePath, '/tmp/pip-shell-test/google-connection.json');
+});
+
+test('Google accepts a public client ID without a secret and opens only the Google OAuth URL', async () => {
+  const { handlers, panel, files, googleOptions, calls } = shell();
+  files.set(path.join(__dirname, '../desktop/google-config.json'), JSON.stringify({ clientId: '123-public.apps.googleusercontent.com' }));
+  const status = await handlers.get('pip:google-status')(panel);
+  assert.equal(status.configured, true);
+  assert.equal(googleOptions[0].clientId, '123-public.apps.googleusercontent.com');
+  assert.equal(Object.hasOwn(googleOptions[0], 'clientSecret'), false);
+  const { createGoogleService } = await import('../desktop/google-service.mjs');
+  const realService = createGoogleService({ ...googleOptions[0], fetchImpl: async () => { throw new Error('Status must not make a network request.'); } });
+  assert.equal((await realService.getStatus()).configured, true, 'omitting a registration secret must satisfy the real service factory contract');
+  const open = googleOptions[0].openExternal;
+  for (const url of ['http://accounts.google.com/o/oauth2/v2/auth', 'https://accounts.google.com.evil.test/o/oauth2/v2/auth', 'https://accounts.google.com:444/o/oauth2/v2/auth', 'https://a:b@accounts.google.com/o/oauth2/v2/auth', 'file:///tmp/local', 'https://accounts.google.com/other', 'https://accounts.google.com/o/oauth2/v2/auth#fragment']) await assert.rejects(open(url));
+  assert.deepEqual(calls, []);
+  await open('https://accounts.google.com/o/oauth2/v2/auth?client_id=123-public.apps.googleusercontent.com');
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].external, /^https:\/\/accounts\.google\.com\/o\/oauth2\/v2\/auth\?/);
+  const invalid = shell();
+  invalid.files.set(path.join(__dirname, '../desktop/google-config.json'), '{"clientId":"private-token-not-a-client-id"}');
+  await assert.rejects(invalid.handlers.get('pip:google-status')(invalid.panel), /public Google client ID/);
+  assert.equal(invalid.googleOptions.length, 0);
+});
+
+test('packaged Google client configuration stays in main and never reads development credentials', async () => {
+  const clientSecret = 'synthetic-registration-secret';
+  const { handlers, panel, files, googleOptions, fileReads, fileWrites } = shell({ isPackaged: true });
+  files.set(path.join(__dirname, '../desktop/google-config.json'), JSON.stringify({ clientId: '123-public.apps.googleusercontent.com', clientSecret }));
+  files.set(path.join(__dirname, '../desktop/.google-client.json'), 'malformed developer data must not be read');
+  const status = await handlers.get('pip:google-status')(panel);
+  assert.equal(googleOptions[0].clientSecret, clientSecret);
+  assert.equal(status.configured, true);
+  assert.doesNotMatch(JSON.stringify(status), /synthetic-registration-secret|clientSecret/);
+  assert.ok(!fileReads.some((name) => name.endsWith('/.google-client.json')));
+  assert.deepEqual(fileWrites, [], 'registration config must not be copied to user token storage');
+});
+
+test('development Google configuration merges only a hidden secret for the same public client ID', async () => {
+  const clientId = '123-public.apps.googleusercontent.com';
+  const { handlers, panel, files, googleOptions, fileWrites } = shell();
+  files.set(path.join(__dirname, '../desktop/google-config.json'), JSON.stringify({ clientId }));
+  files.set(path.join(__dirname, '../desktop/.google-client.json'), JSON.stringify({ clientId, clientSecret: 'synthetic-local-registration-secret' }));
+  const status = await handlers.get('pip:google-status')(panel);
+  assert.equal(googleOptions[0].clientId, clientId);
+  assert.equal(googleOptions[0].clientSecret, 'synthetic-local-registration-secret');
+  assert.doesNotMatch(JSON.stringify(status), /synthetic-local-registration-secret|clientSecret/);
+  assert.deepEqual(fileWrites, []);
+  for (const raw of [
+    'not JSON', JSON.stringify({ clientId: '456-other.apps.googleusercontent.com', clientSecret: 'synthetic-wrong-client-secret' }),
+    JSON.stringify({ clientId, clientSecret: 'synthetic-secret', unexpected: true }),
+    JSON.stringify({ clientId }), JSON.stringify({ clientId, clientSecret: 'synthetic-secret', excess: 'x'.repeat(16384) }),
+  ]) {
+    const invalid = shell();
+    invalid.files.set(path.join(__dirname, '../desktop/google-config.json'), JSON.stringify({ clientId }));
+    invalid.files.set(path.join(__dirname, '../desktop/.google-client.json'), raw);
+    await assert.rejects(invalid.handlers.get('pip:google-status')(invalid.panel), (error) => /missing its Google desktop client configuration/.test(error.message) && !/synthetic|wrong-client|not JSON/.test(error.message));
+    assert.equal(invalid.googleOptions.length, 0, 'malformed or mismatched private config must fail closed');
+  }
+});
+
+test('Google registration secrets are bounded and reject spaces and control characters', async () => {
+  const clientId = '123-public.apps.googleusercontent.com';
+  for (const clientSecret of ['', null, 123, 'with space', 'with\nnewline', 'with\u0000null', 'with\u0085control', 'x'.repeat(513)]) {
+    for (const hidden of [false, true]) {
+      const instance = shell({ isPackaged: !hidden });
+      instance.files.set(path.join(__dirname, '../desktop/google-config.json'), JSON.stringify(hidden ? { clientId } : { clientId, clientSecret }));
+      if (hidden) instance.files.set(path.join(__dirname, '../desktop/.google-client.json'), JSON.stringify({ clientId, clientSecret }));
+      await assert.rejects(instance.handlers.get('pip:google-status')(instance.panel), /missing its Google desktop client configuration/);
+      assert.equal(instance.googleOptions.length, 0);
+    }
+  }
+  const oversized = shell({ isPackaged: true });
+  oversized.files.set(path.join(__dirname, '../desktop/google-config.json'), JSON.stringify({ clientId, clientSecret: 'synthetic-secret', extra: 'x'.repeat(16384) }));
+  await assert.rejects(oversized.handlers.get('pip:google-status')(oversized.panel), /public Google client ID/);
+});
+
+test('missing Google client secret diagnostics are fixed and do not expose registration details', async () => {
+  const code = 'oauth_client_secret_required';
+  const { handlers, panel } = shell({ googleMethods: {
+    connect: async () => { throw Object.assign(new Error('provider text synthetic-registration-secret'), { code }); },
+    sendEmail: async () => { throw Object.assign(new Error('provider text synthetic-registration-secret'), { code }); },
+  } });
+  await assert.rejects(handlers.get('pip:google-connect')(panel), (error) => error.message === 'This Pip build is missing its Google desktop client configuration. Ask the project owner to update Pip.');
+  const result = await handlers.get('pip:google-send-email')(panel, {});
+  assert.equal(result.error.code, code);
+  assert.equal(result.error.message, 'This Pip build is missing its Google desktop client configuration. Ask the project owner to update Pip.');
+  assert.doesNotMatch(JSON.stringify(result), /synthetic-registration-secret|provider text/);
+});
+
+test('Google execution serializes mutations and blocks quitting until the delivery record finishes', async () => {
+  let finish;
+  let started;
+  const startedPromise = new Promise((resolve) => { started = resolve; });
+  const success = { ok: true, status: 'completed', requestId: 'request-1', providerId: 'provider-1', accountEmail: 'owner@example.com', url: 'https://attacker.invalid/steal', accessToken: 'private-token' };
+  const { handlers, panel, pet, calls, googleCalls } = shell({ googleMethods: { sendEmail: async () => { started(); return new Promise((resolve) => { finish = resolve; }); } } });
+  const execution = handlers.get('pip:google-send-email')(panel, { requestId: 'request-1' });
+  await startedPromise;
+  for (const name of ['connect', 'disconnect', 'cancel-connect']) await assert.rejects(handlers.get(`pip:google-${name}`)(panel), /in progress/);
+  const duplicate = await handlers.get('pip:google-add-calendar-event')(panel, {});
+  assert.equal(duplicate.error.code, 'busy');
+  await handlers.get('pip:quit')(pet);
+  assert.deepEqual(calls, ['quit-confirmation']);
+  assert.deepEqual(googleCalls.map((entry) => entry.method), ['sendEmail']);
+  finish(success);
+  const result = await execution;
+  assert.deepEqual(JSON.parse(JSON.stringify(result)), { ok: true, status: 'completed', requestId: 'request-1', providerId: 'provider-1', accountEmail: 'owner@example.com' });
+  await handlers.get('pip:quit')(pet);
+  assert.equal(calls.at(-1), 'quit');
+});
+
+test('Google OAuth cancellation stays available during a pending connection', async () => {
+  let rejectConnect;
+  let started;
+  const startedPromise = new Promise((resolve) => { started = resolve; });
+  const status = { configured: true, connected: false, connecting: false, email: null, capabilities: {} };
+  const { handlers, panel, googleCalls } = shell({ googleMethods: {
+    connect: async () => { started(); return new Promise((_resolve, reject) => { rejectConnect = reject; }); },
+    cancelConnect: async () => { rejectConnect(Object.assign(new Error('private-provider-text'), { code: 'oauth_cancelled' })); return status; },
+  } });
+  const connection = handlers.get('pip:google-connect')(panel);
+  const rejected = assert.rejects(connection, /connection was cancelled/);
+  await startedPromise;
+  assert.equal((await handlers.get('pip:google-cancel-connect')(panel)).connecting, false);
+  await rejected;
+  await handlers.get('pip:google-disconnect')(panel);
+  assert.deepEqual(googleCalls.map((entry) => entry.method), ['connect', 'cancelConnect', 'disconnect']);
+});
+
+test('Google execution exposes fixed diagnostics and preserves uncertainty without leaking errors', async () => {
+  for (const [method, code, expected] of [
+    ['send-email', 'delivery_unknown', 'delivery_unknown'], ['add-calendar-event', 'calendar_unknown', 'calendar_unknown'],
+    ['send-email', 'account_changed', 'account_changed'], ['send-email', '__proto__', 'delivery_unknown'], ['add-calendar-event', undefined, 'calendar_unknown'],
+  ]) {
+    const { handlers, panel } = shell({ googleMethods: { [method === 'send-email' ? 'sendEmail' : 'addCalendarEvent']: async () => { throw Object.assign(new Error('private-refresh-token user transcript'), { code }); } } });
+    const result = await handlers.get(`pip:google-${method}`)(panel, {});
+    assert.equal(result.ok, false);
+    assert.equal(result.error.code, expected);
+    assert.doesNotMatch(JSON.stringify(result), /private-refresh-token|user transcript/);
+  }
+});
+
+test('preload exposes Google operations through their specific IPC channels only', async () => {
+  let bridge;
+  const sent = [];
+  vm.runInNewContext(readFileSync(path.join(__dirname, '../desktop/preload.cjs'), 'utf8'), { require: () => ({
+    contextBridge: { exposeInMainWorld: (_name, value) => { bridge = value; } },
+    ipcRenderer: { invoke: async (channel, value) => { sent.push({ channel, value }); } },
+  }) });
+  for (const method of ['getGoogleStatus', 'connectGoogle', 'cancelGoogleConnect', 'disconnectGoogle', 'sendGoogleEmail', 'addGoogleCalendarEvent']) await bridge[method]({ marker: method });
+  assert.deepEqual(sent.map((item) => item.channel), ['pip:google-status', 'pip:google-connect', 'pip:google-cancel-connect', 'pip:google-disconnect', 'pip:google-send-email', 'pip:google-add-calendar-event']);
+  assert.equal(bridge.openExternal, undefined);
 });

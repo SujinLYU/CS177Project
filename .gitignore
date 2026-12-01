@@ -1,4 +1,6 @@
 .env
+desktop/.google-client.json
+desktop/.google-client-*.tmp
 node_modules/
 .DS_Store
 coverage/

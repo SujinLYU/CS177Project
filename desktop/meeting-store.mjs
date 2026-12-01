@@ -10,6 +10,7 @@ const normalized = (value) => text(value).normalize('NFKC').toLowerCase().replac
 const titleKey = (value) => normalized(value).replace(/[^\p{L}\p{N}\s]/gu, '').replace(/\s+/gu, ' ').trim();
 const evidenceKey = (value) => normalized(value).replace(/^\[?\d{1,2}:\d{2}(?::\d{2})?\]?\s*/u, '');
 const number = (value) => Number.isFinite(value) && value >= 0 ? value : 0;
+const requestId = (value) => typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value) ? value : '';
 const timestamp = (value) => {
   if (typeof value !== 'string' && typeof value !== 'number' && !(value instanceof Date)) return null;
   const date = new Date(value);
@@ -25,6 +26,32 @@ function hash(value) {
 /** Task identity ignores provider IDs, casing, spacing and transcript timestamps. */
 export function taskIdentity(task) {
   return `${text(task?.type)}:${evidenceKey(task?.evidence)}`;
+}
+
+function cleanGoogleAction(value, type) {
+  if (!object(value) || !['email', 'schedule'].includes(type) || !object(value.form)) return null;
+  const fields = type === 'email' ? ['accountEmail', 'to', 'subject', 'body'] : ['accountEmail', 'title', 'description', 'startLocal', 'endLocal', 'timeZone'];
+  const cleaned = { form: Object.fromEntries(fields.map((field) => [field, text(value.form[field])])), state: 'draft' };
+  if (!requestId(value.requestId)) return cleaned;
+  cleaned.requestId = value.requestId;
+  cleaned.state = ['sending', 'failed', 'delivery_unknown', 'completed'].includes(value.state) ? value.state : 'delivery_unknown';
+  cleaned.accountEmail = text(value.accountEmail);
+  if (object(value.payload)) {
+    const payloadFields = type === 'email' ? ['accountEmail', 'subject', 'body'] : ['accountEmail', 'title', 'description', 'start', 'end', 'timeZone'];
+    cleaned.payload = Object.fromEntries(payloadFields.map((field) => [field, text(value.payload[field])]));
+    if (type === 'email') cleaned.payload.to = strings(value.payload.to);
+  }
+  if (timestamp(value.startedAt)) cleaned.startedAt = timestamp(value.startedAt);
+  if (object(value.error)) cleaned.error = { code: text(value.error.code, 'unknown'), message: text(value.error.message, 'The request could not be completed.') };
+  const receipt = value.receipt;
+  if (object(receipt) && receipt.requestId === cleaned.requestId && receipt.accountEmail === cleaned.accountEmail && text(receipt.providerId).trim()) {
+    cleaned.receipt = { requestId: receipt.requestId, accountEmail: receipt.accountEmail, providerId: receipt.providerId };
+    if (typeof receipt.url === 'string' && /^https:\/\//i.test(receipt.url)) cleaned.receipt.url = receipt.url;
+  }
+  // A restored "completed" flag without a matching provider receipt cannot
+  // become a fresh, resendable action.
+  if (cleaned.state === 'completed' && !cleaned.receipt) cleaned.state = 'delivery_unknown';
+  return cleaned;
 }
 
 function cleanTask(task) {
@@ -45,9 +72,14 @@ function cleanTask(task) {
   if (typeof task.approvedDraft === 'string') cleaned.approvedDraft = task.approvedDraft;
   if (timestamp(task.approvedAt)) cleaned.approvedAt = timestamp(task.approvedAt);
   if (timestamp(task.completedAt)) cleaned.completedAt = timestamp(task.completedAt);
+  const googleAction = cleanGoogleAction(task.googleAction, task.type);
+  if (googleAction) cleaned.googleAction = googleAction;
   if (object(task.result) && ['local-draft', 'simulated-action'].includes(task.result.kind) && typeof task.result.text === 'string') {
     cleaned.result = { kind: task.result.kind, text: task.result.text };
     if (typeof task.result.action === 'string') cleaned.result.action = task.result.action;
+  }
+  if (task.result?.kind === 'google-action' && googleAction?.state === 'completed' && googleAction.receipt && typeof task.result.text === 'string') {
+    cleaned.result = { kind: 'google-action', action: task.type === 'email' ? 'send-email' : 'add-calendar-event', text: task.result.text, ...googleAction.receipt };
   }
   if (cleaned.status === 'approved' && (!cleaned.approvedAt || cleaned.approvedDraft !== cleaned.draft)) cleaned.status = 'suggested';
   if (cleaned.status === 'completed' && !cleaned.result) cleaned.status = 'suggested';
@@ -124,7 +156,15 @@ function cleanState(state) {
 /** Loading is read-only: even malformed history and the legacy key are left intact. */
 export function loadMeetings(storage) {
   const saved = readJSON(storage, MEETING_STORE_KEY);
-  if (object(saved) && saved.version === 2 && Array.isArray(saved.meetings)) return cleanState(saved);
+  if (object(saved) && saved.version === 2 && Array.isArray(saved.meetings)) {
+    const state = cleanState(saved);
+    for (const meeting of state.meetings) for (const task of meeting.analysis?.tasks || []) {
+      if (task.googleAction?.state !== 'sending') continue;
+      task.googleAction.state = 'delivery_unknown';
+      task.googleAction.error = { code: task.type === 'email' ? 'delivery_unknown' : 'calendar_unknown', message: task.type === 'email' ? 'Pip closed before delivery was confirmed. Check Sent in Gmail before taking another action.' : 'Pip closed before the event was confirmed. Check your Google Calendar before taking another action.' };
+    }
+    return state;
+  }
   const legacy = readJSON(storage, LEGACY_MEETING_STORE_KEY);
   if (!object(legacy) || legacy.version !== 1 || typeof legacy.transcript !== 'string') return { meetings: [], selectedId: null };
   if (!legacy.transcript.trim() && !legacy.analysis && !number(legacy.segmentCount)) return { meetings: [], selectedId: null };
@@ -202,7 +242,7 @@ export function mergeAnalysis(previous, incoming) {
   const usedIds = new Set(previousTasks.map((task) => task.id));
   const tasks = newTasks.map((task, index) => {
     const prior = matches.has(index) ? previousTasks[matches.get(index)] : null;
-    if (prior && prior.status !== 'suggested') return prior;
+    if (prior && (prior.status !== 'suggested' || prior.googleAction)) return prior;
     let id = prior?.id || `task-${hash(taskIdentity(task))}`;
     if (!prior) {
       const base = id;
@@ -219,7 +259,7 @@ export function mergeAnalysis(previous, incoming) {
     };
   });
   previousTasks.forEach((task, index) => {
-    if (!consumed.has(index) && (task.status !== 'suggested' || edited(task))) tasks.push(task);
+    if (!consumed.has(index) && (task.status !== 'suggested' || edited(task) || task.googleAction)) tasks.push(task);
   });
   return { ...fresh, tasks };
 }

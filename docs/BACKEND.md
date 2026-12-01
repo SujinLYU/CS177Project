@@ -1,8 +1,8 @@
 # Pip 后端
 
-Pip 桌面版把转写与任务分析交给后端。使用者只需要后端地址和项目负责人发放的连接码；OpenAI API key 留在后端，不进入安装包或桌面界面。邮件与日历按钮目前仍是模拟操作，尚未接入 Google OAuth、Gmail 发送或 Calendar 创建事件。
+Pip 桌面版把转写与任务分析交给后端。使用者只需要后端地址和项目负责人发放的连接码；OpenAI API key 留在后端，不进入安装包或桌面界面。Google 邮件和日历使用桌面端独立 OAuth 与 API，不经过这个 AI 后端；配置和验证状态见 [GOOGLE.md](GOOGLE.md)。
 
-**当前状态：用户已执行数据库迁移并部署函数；公开健康检查返回 200，未提供连接码的配置请求返回 401 `invalid_access_code`。** 应用预填 `https://tcfmjrlfhjbvczycoyxu.supabase.co/functions/v1/pip-api`。Vault 配置、有效连接码、真实 AI 分析与转写尚待端到端验证；健康检查通过不代表这些步骤已经完成。也可以使用下方的本地后端验证连接流程，或离线使用 Local rules demo。
+**当前状态：用户已完成数据库、函数、Vault 与连接码配置，并确认上传 transcript 后真实 AI 任务生成成功。** 公开健康检查返回 200，未提供连接码的配置请求返回 401 `invalid_access_code`。应用预填 `https://tcfmjrlfhjbvczycoyxu.supabase.co/functions/v1/pip-api`。云端音频转写仍需单独验证。也可以使用下方的本地后端验证连接流程，或离线使用 Local rules demo。
 
 ## 云端部署：项目负责人操作一次
 
@@ -87,7 +87,7 @@ select public.pip_backend_revoke_token('CONNECTION_CODE_ID'::uuid);
 1. 请求函数地址下的 `/health`，应得到 `{"ok":true,"service":"pip-backend"}`。这只验证函数可访问，不能证明 Vault、连接码或 AI 正常。
 2. 打开 Pip → **Setup & permissions**，填写函数基础地址与连接码，点击 **Connect**。地址不包含 `/v1/config` 等接口路径。
 3. 用 **Demo the workflow** 导入 `examples/demo-meeting-transcript.txt`，确认 **AI analysis** 成功生成任务。这一步会调用真实 AI。
-4. 再测试一段短录音，确认转写成功。邮件和日历按钮仍应显示模拟完成反馈。
+4. 再测试一段短录音，确认转写成功。Google 邮件和日历执行需另按 [GOOGLE.md](GOOGLE.md) 配置与验证。
 
 只有完成以上验证后，才向评审提供云端演示说明。
 
@@ -132,4 +132,4 @@ npm run backend -- --port 4174 --data-dir /absolute/path/to/pip-private-data
 
 后端自动测试使用替代 AI 服务，覆盖鉴权、请求校验、配额错误、提供方错误和敏感信息边界；不会产生付费 AI 请求。运行 `npm test` 检查当前源码，运行 `npm run build:supabase` 检查云端单文件能否生成。云端上线后的 Vault 权限、实际模型可用性和端到端转写仍需单独验证。
 
-本次后端只提供转写与任务分析。真正发送邮件或创建日历事件还需要后续接入 Google OAuth、按用户保存授权凭证，以及实现审核后执行的 API；现在的 **Send email** 和 **Add to Google Calendar** 仍不会发送或添加。
+这个后端只提供转写与任务分析。桌面版的 **Send email** 和 **Add to Google Calendar** 使用本机保存的 Google 授权；不在 Supabase 中保存 Google token。两部分的可用性应分别测试。

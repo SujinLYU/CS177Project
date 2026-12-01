@@ -6,6 +6,11 @@ import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { configForGooglePackage } from './google-owner-config.mjs';
 
+const args = process.argv.slice(2);
+const targetPlatform = args.find(v => v.startsWith('--platform='))?.split('=')[1] || process.platform;
+const targetArch = args.find(v => v.startsWith('--arch='))?.split('=')[1] || process.arch;
+if (args.some(v => !/^--(platform|arch)=/.test(v)) || !['darwin','win32','linux'].includes(targetPlatform) || !['x64','arm64','universal'].includes(targetArch) || (targetArch === 'universal' && targetPlatform !== 'darwin')) throw new Error('Use --platform=darwin|win32|linux --arch=x64|arm64|universal (universal is Mac only).');
+if (targetPlatform === 'darwin' && process.platform !== 'darwin') throw new Error('Build and sign Mac packages on macOS.');
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const googleConfig = await configForGooglePackage(root);
 const pkg = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'));
@@ -27,10 +32,11 @@ try {
   const outputs = await packager({
     dir: stage,
     out: buildStage,
+    tmpdir: join(buildStage, "work"),
     name: 'Pip',
     executableName: 'Pip',
-    platform: process.platform,
-    arch: process.arch,
+    platform: targetPlatform,
+    arch: targetArch,
     electronVersion: electronPkg.version,
     appBundleId: 'com.pip.meeting-companion',
     appCategoryType: 'public.app-category.productivity',
@@ -44,8 +50,8 @@ try {
     },
   });
   for (const output of outputs) {
-    const destination = join(root, 'dist', `Pip-${process.platform}-${process.arch}`);
-    if (process.platform === 'darwin') {
+    const destination = join(root, 'dist', `Pip-${targetPlatform}-${targetArch}`);
+    if (targetPlatform === 'darwin') {
       const application = join(output, 'Pip.app');
       const signing = spawnSync('/usr/bin/codesign', ['--force', '--deep', '--sign', '-', application], { encoding: 'utf8' });
       if (signing.status !== 0) throw new Error(`Local ad-hoc signing failed: ${signing.stderr}`);
@@ -58,11 +64,11 @@ try {
       await rm(target, { recursive: true, force: true });
       await cp(join(output, name), target, { recursive: true, verbatimSymlinks: true });
     }
-    if (process.platform === 'darwin') {
+    if (targetPlatform === 'darwin') {
       const verification = spawnSync('/usr/bin/codesign', ['--verify', '--deep', '--strict', join(destination, 'Pip.app')], { encoding: 'utf8' });
       if (verification.status !== 0) throw new Error(`Packaged app verification failed: ${verification.stderr}`);
     }
-    console.log(`Pip desktop app: ${process.platform === 'darwin' ? join(destination, 'Pip.app') : destination}`);
+    console.log(`Pip desktop app: ${targetPlatform === 'darwin' ? join(destination, 'Pip.app') : destination}`);
   }
   console.log('AI credentials stay on the Pip backend. Sign in to Google in Setup & permissions after deploying the Google backend update.');
 } finally { await Promise.all([rm(stage, { recursive: true, force: true }), rm(buildStage, { recursive: true, force: true })]); }

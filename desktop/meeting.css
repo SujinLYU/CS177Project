@@ -161,6 +161,11 @@ dialog::backdrop { background: #30412a36; backdrop-filter: blur(3px); }
 .settings-section { border-top: 1px solid var(--line); padding-top: 19px; margin-top: 21px; }
 .settings-section:first-child { border-top: 0; padding-top: 0; margin-top: 0; }
 .settings-section h3 { font-size: 12px; font-weight: 600; }
+.account-heading { display: flex; align-items: center; justify-content: space-between; gap: 14px; }
+.account-ai-status { color: #87977b; font-size: 10px; line-height: 1.5; text-align: right; }
+.account-ai-status.ready { color: #567744; }
+.advanced-settings summary { cursor: pointer; color: #8b9880; font-size: 11px; }
+.advanced-settings[open] summary { margin-bottom: 15px; }
 .settings-copy p { font-size: 11px; line-height: 1.8; color: #87977b; margin-top: 12px; }
 .settings-copy p.notice { margin-top: 12px; }
 .settings-copy strong { color: #617d50; font-weight: 550; }

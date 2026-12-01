@@ -16,7 +16,7 @@ npm install
 npm run desktop
 ```
 
-打开 **Setup & permissions**，填写项目负责人提供的后端地址与连接码，点击 **Connect**。开发版与打包版都通过同一套后端接口调用 AI，使用者不需要 OpenAI API key。连接成功后会启用 AI 分析与边录边转写；没有后端时可以选择 **Local rules demo** 导入会议文本演示。
+打开 **Setup & permissions**，点击 **Connect Google** 登录；部署新版云端鉴权后自动连接 AI 后端，无需填写地址或连接码。开发版与打包版都通过同一套后端接口调用 AI，使用者不需要 OpenAI API key。连接成功后会启用 AI 分析与边录边转写；没有后端时可以选择 **Local rules demo** 导入会议文本演示。
 
 后端配置见 [BACKEND.md](BACKEND.md)。云端后端部署成功后无需在使用者电脑运行服务；若使用本地开发后端，则另开终端执行 `npm run backend` 并保持运行，在浏览器的 `http://127.0.0.1:4174/setup` 完成负责人配置，再让 Pip 连接 `http://127.0.0.1:4174`。预填的云端地址需要先部署与验证，不能凭地址判断服务可用。
 

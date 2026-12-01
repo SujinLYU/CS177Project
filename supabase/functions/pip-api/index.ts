@@ -1,4 +1,5 @@
 import { createPipHandler, createSupabaseRpc } from '../_shared/pip-handler.mjs';
+import { createGoogleIdTokenVerifier } from '../_shared/google-id-token.mjs';
 import { analyzeWithAI } from '../../../extension/lib/ai-analysis.mjs';
 import { transcribeAudio, validateAudio } from '../../../desktop/transcription.mjs';
 
@@ -8,4 +9,5 @@ const rpc = createSupabaseRpc({
   projectUrl: Deno.env.get('SUPABASE_URL')!,
   serviceRoleKey: Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!,
 });
-Deno.serve(createPipHandler({ rpc, analyze: analyzeWithAI, transcribe: transcribeAudio, validateAudio }));
+const verifyGoogleIdToken = createGoogleIdTokenVerifier();
+Deno.serve(createPipHandler({ rpc, analyze: analyzeWithAI, transcribe: transcribeAudio, validateAudio, verifyGoogleIdToken }));

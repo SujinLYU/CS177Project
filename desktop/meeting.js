@@ -29,6 +29,9 @@ let configRequestVersion = 0;
 let googleStatus = { configured: false, connected: false, connecting: false, email: '', capabilities: { sendEmail: false, addCalendarEvent: false } };
 let googleConnectionBusy = false;
 let googleConnectionVersion = 0;
+let googleStatusRequestVersion = 0;
+let googleConnectionAction = '';
+let accountRefreshing = false;
 let googleConnectionError = '';
 let googleExecuting = false;
 const googleRequests = new Set();
@@ -45,7 +48,7 @@ const selectedMeeting = () => meetings.find((meeting) => meeting.id === selected
 const selectedSession = () => sessions.get(selectedMeeting()?.id);
 const pendingChunks = (session) => session?.chunks.filter((chunk) => ['queued', 'processing'].includes(chunk.status)) || [];
 const isCapturing = () => ['preparing', 'recording', 'stopping'].includes(phase);
-const isBusy = () => isCapturing() || [...sessions.values()].some((session) => session.queueRunning || pendingChunks(session).length) || Boolean(audioTest) || importingTranscript || backendConnecting;
+const isBusy = () => isCapturing() || [...sessions.values()].some((session) => session.queueRunning || pendingChunks(session).length) || Boolean(audioTest) || importingTranscript || backendConnecting || googleConnectionBusy;
 const dateLabel = (iso) => new Date(iso).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
 const timeLabel = (iso) => new Date(iso).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
 function toast(message) {
@@ -75,7 +78,7 @@ function touch(meeting) { meeting.updatedAt = new Date().toISOString(); }
 function notifyPet() {
   bridge?.setStatus({
     recording: isCapturing() || Boolean(audioTest), phase, audioTesting: Boolean(audioTest),
-    importingTranscript,
+    importingTranscript, connectingBackend: backendConnecting || googleConnectionBusy,
     transcribing: [...sessions.values()].some((session) => session.queueRunning || pendingChunks(session).length),
     pendingCount: meetings.reduce((sum, meeting) => sum + (meeting.analysis?.tasks.filter((task) => task.status === 'suggested').length || 0), 0),
     hasUnsavedAudio: [...sessions.values()].some((session) => session.chunks.length && !session.audioSaved),
@@ -121,12 +124,12 @@ function updateUI() {
   $('#audio-source').disabled = isBusy();
   $('#transcribe-enabled').disabled = isBusy() || !config.aiConfigured;
   $('#summary-mode').disabled = isBusy();
-  const connectionBusy = !runtimeReady || isBusy() || analysisQueue.busy;
+  const connectionBusy = !runtimeReady || isBusy() || analysisQueue.busy || googleConnectionBusy;
   $('#backend-url').disabled = connectionBusy;
   $('#backend-access-code').disabled = connectionBusy;
   $('#connect-backend').disabled = connectionBusy;
   $('#connect-backend').textContent = backendConnecting ? 'Connecting…' : 'Connect';
-  $('#disconnect-backend').disabled = connectionBusy || !(config.backendConnected || config.aiConfigured || config.backendError);
+  $('#disconnect-backend').disabled = connectionBusy || (config.backendAuth ? config.backendAuth !== 'code' : !(config.backendConnected || config.aiConfigured || config.backendError));
   $('#new-meeting').disabled = Boolean(audioTest) || importingTranscript;
   $('#transcript-editor').readOnly = live || pending > 0 || Boolean(session?.queueRunning) || failed.length > 0;
   if ($('#transcript-editor').value !== meeting.transcript) {
@@ -209,7 +212,7 @@ function queueAnalysis(meeting, { force = false, mode } = {}) {
   if (transcript.length < 20 || (!force && lastAnalyzed.get(meeting.id) === transcript)) return;
   if (transcript.length > MAX_TRANSCRIPT_LENGTH) { analysisErrors.set(meeting.id, 'Live actions paused: this transcript exceeds 20,000 characters. Export it, then shorten the text to refresh actions.'); updateUI(); return; }
   const selectedMode = mode || sessions.get(meeting.id)?.analysisMode || $('#summary-mode').value;
-  if (selectedMode === 'ai' && !config.aiConfigured) { analysisErrors.set(meeting.id, 'Connect the Pip backend in Setup & permissions, or select Local rules demo.'); updateUI(); return; }
+  if (selectedMode === 'ai' && !config.aiConfigured) { analysisErrors.set(meeting.id, 'Connect Google in Settings to use AI, or select Local rules demo.'); updateUI(); return; }
   analysisErrors.delete(meeting.id);
   analysisQueue.enqueue(meeting.id, { transcript, mode: selectedMode });
   updateUI();
@@ -325,6 +328,7 @@ function renderAudioTest() {
 }
 
 function applyConfig(nextConfig, { resetForm = false, enableAI = false } = {}) {
+  const becameReady = nextConfig.aiConfigured && (!config.aiConfigured || (nextConfig.backendAuth === 'google' && nextConfig.backendEmail !== config.backendEmail));
   config = nextConfig;
   runtimeReady = true;
   const backendUrl = config.backendUrl || 'https://tcfmjrlfhjbvczycoyxu.supabase.co/functions/v1/pip-api';
@@ -336,26 +340,29 @@ function applyConfig(nextConfig, { resetForm = false, enableAI = false } = {}) {
   const systemPermission = config.platform === 'darwin' ? 'Computer sound: verify with the local test' : `Screen: ${config.permissions?.screen || 'unknown'}`;
   $('#config-status').textContent = `Microphone: ${config.permissions?.microphone || 'unknown'} · ${systemPermission} · Transcription: ${config.aiConfigured ? config.transcriptionModel : 'not configured'}`;
   const connected = config.backendConnected ?? config.aiConfigured;
-  $('#backend-connection-status').textContent = config.backendError || (connected ? config.aiConfigured ? 'Connected. AI transcription and analysis are ready.' : 'Connected. Ask the project owner to finish setting up AI on the backend.' : 'Not connected. Enter the address and connection code to enable AI.');
+  $('#backend-connection-status').textContent = config.backendError || (config.backendAuth === 'google' ? 'Using Google sign-in. No connection code is needed.' : connected ? config.aiConfigured ? 'Custom backend connected. AI transcription and analysis are ready.' : 'Custom backend connected. AI setup is still needed on the server.' : 'No custom backend connected. Google sign-in is the normal setup.');
   $('#backend-connection-status').classList.toggle('error-text', Boolean(config.backendError));
   if (config.platform === 'darwin') $('#audio-permission-help').textContent = 'macOS asks when audio starts. Allow Pip under Microphone and System Audio Recording Only in System Settings → Privacy & Security. The audio-only permission may appear inside Screen & System Audio Recording. Pip uses its own window as the required video source; it does not capture your desktop.';
   if (!config.aiConfigured) {
     $('#transcribe-enabled').checked = false;
     $('#summary-mode').value = 'demo';
-    $('#config-banner').innerHTML = 'Connect Pip backend in <button>Setup & permissions</button> to enable AI. Local rules demo is available.';
+    $('#config-banner').innerHTML = googleStatus.connected ? 'AI is not ready yet. <button>Check Settings</button> for its status. Local rules demo is available.' : 'Connect Google in <button>Settings</button> to use AI. Local rules demo is available.';
     $('#config-banner').hidden = false;
   } else {
     $('#config-banner').hidden = true;
-    if (enableAI) { $('#summary-mode').value = 'ai'; $('#transcribe-enabled').checked = true; }
+    if (enableAI || becameReady) { $('#summary-mode').value = 'ai'; $('#transcribe-enabled').checked = true; }
   }
   updateUI();
 }
 
-async function refreshConfig() {
+async function refreshConfig({ connectionVersion = googleConnectionVersion, allowDuringGoogleConnect = false, enableAI = false } = {}) {
   if (!bridge) throw new Error('Open the desktop app with npm run desktop. This recording window needs the native Pip runtime.');
   const requestVersion = ++configRequestVersion;
   const nextConfig = await bridge.getConfig();
-  if (requestVersion === configRequestVersion && !backendConnecting) applyConfig(nextConfig);
+  if (requestVersion === configRequestVersion && connectionVersion === googleConnectionVersion && !backendConnecting && (!googleConnectionBusy || allowDuringGoogleConnect)) {
+    if (nextConfig.backendAuth === 'google' && (!googleStatus.connected || !sameAccount(nextConfig.backendEmail, googleStatus.email))) return;
+    applyConfig(nextConfig, { enableAI });
+  }
 }
 
 async function changeBackend(disconnect = false) {
@@ -383,7 +390,6 @@ async function changeBackend(disconnect = false) {
 function openSettings() {
   void refreshGoogleStatus();
   if (!$('#settings-dialog').open) $('#settings-dialog').showModal();
-  if (!backendConnecting) void refreshConfig().catch((error) => { $('#backend-connection-status').textContent = cleanError(error); $('#backend-connection-status').classList.add('error-text'); });
 }
 
 function cancelAudioTest(reason) {
@@ -451,24 +457,34 @@ const actionComplete = (task) => ['simulated-action', 'google-action'].includes(
 const systemTimeZone = () => Intl.DateTimeFormat().resolvedOptions().timeZone;
 const sameAccount = (left, right) => Boolean(left && right && left.toLowerCase() === right.toLowerCase());
 const googlePayloadSignature = (payload) => JSON.stringify(Object.keys(payload || {}).sort().map((key) => [key, payload[key]]));
+const meetingWorkActive = () => isCapturing() || [...sessions.values()].some((session) => session.queueRunning || pendingChunks(session).length) || Boolean(audioTest) || importingTranscript || analysisQueue.busy;
 function googleConnectionCopy() {
   if (googleConnectionError) return googleConnectionError;
-  if (googleConnectionBusy || googleStatus.connecting) return 'Finish connecting in your browser, or cancel here.';
+  if (googleConnectionBusy || googleStatus.connecting) return googleConnectionAction === 'disconnect' ? 'Signing out…' : googleConnectionAction === 'cancel' ? 'Cancelling…' : 'Connecting… Finish in your browser, or cancel here.';
   if (!googleStatus.configured) return 'Google connection is not enabled in this build yet.';
-  return googleStatus.connected ? `Connected as ${googleStatus.email}` : 'Connect Google to send email and add calendar events after review.';
+  return googleStatus.connected ? `Connected as ${googleStatus.email}` : 'Connect Google to use AI, send email, and add calendar events after review.';
 }
 function renderGoogleSettings() {
   $('#google-connection-status').textContent = googleConnectionCopy() + (googleStatus.connected && !googleConnectionBusy && !googleStatus.connecting && !googleConnectionError ? '. This account is used for all meetings and tasks.' : '');
+  const aiReady = Boolean(config.aiConfigured);
+  $('#google-ai-status').textContent = googleConnectionBusy || (accountRefreshing && !aiReady) ? 'Connecting…' : aiReady ? 'AI ready' : googleStatus.connected ? 'AI unavailable' : 'Sign in to use AI';
+  $('#google-ai-status').classList.toggle('ready', aiReady && !googleConnectionBusy);
+  if (googleStatus.connected && !aiReady && config.backendError && !googleConnectionBusy && !googleConnectionError) $('#google-connection-status').textContent += ` ${config.backendError}`;
   $('#google-connection-status').classList.toggle('error-text', Boolean(googleConnectionError));
   $('#connect-google').hidden = googleConnectionBusy || googleStatus.connecting;
   $('#connect-google').textContent = googleStatus.connected ? 'Reconnect Google' : 'Connect Google';
-  $('#connect-google').disabled = !googleStatus.configured || googleExecuting;
+  $('#connect-google').classList.toggle('primary', !googleStatus.connected);
+  $('#connect-google').classList.toggle('secondary', googleStatus.connected);
+  $('#connect-google').disabled = !googleStatus.configured || googleExecuting || backendConnecting || meetingWorkActive();
   $('#cancel-google').hidden = !(googleConnectionBusy || googleStatus.connecting);
   $('#disconnect-google').hidden = !googleStatus.connected || googleConnectionBusy;
-  $('#disconnect-google').disabled = googleExecuting;
+  $('#disconnect-google').disabled = googleExecuting || backendConnecting || meetingWorkActive();
 }
 function applyGoogleStatus(value) {
   googleStatus = { configured: Boolean(value?.configured), connected: Boolean(value?.connected), connecting: Boolean(value?.connecting), email: typeof value?.email === 'string' ? value.email : '', capabilities: { sendEmail: Boolean(value?.capabilities?.sendEmail), addCalendarEvent: Boolean(value?.capabilities?.addCalendarEvent) } };
+  if (config.backendAuth === 'google' && (!googleStatus.connected || !sameAccount(config.backendEmail, googleStatus.email))) {
+    applyConfig({ ...config, aiConfigured: false, backendConnected: false, backendEmail: '', backendAuth: 'none', backendError: '' });
+  }
   renderGoogleSettings();
 }
 function refreshOpenGoogleReview() {
@@ -476,41 +492,63 @@ function refreshOpenGoogleReview() {
   if ($('#review-dialog').open && isGoogleTask(task) && !actionComplete(task)) openReview(task.id);
 }
 async function refreshGoogleStatus({ review = true } = {}) {
-  if (!bridge?.getGoogleStatus || googleConnectionBusy) { renderGoogleSettings(); return; }
+  if (googleConnectionBusy || backendConnecting) { renderGoogleSettings(); return; }
   const version = googleConnectionVersion;
+  const requestVersion = ++googleStatusRequestVersion;
+  accountRefreshing = true; renderGoogleSettings();
+  let configRequested = false;
   try {
-    const value = await bridge.getGoogleStatus();
-    if (version !== googleConnectionVersion) return;
+    const value = bridge?.getGoogleStatus ? await bridge.getGoogleStatus() : googleStatus;
+    if (version !== googleConnectionVersion || requestVersion !== googleStatusRequestVersion) return;
     // A status read can succeed while OAuth itself failed. Keep that failure
     // visible until a connection succeeds or the user starts/cancels an attempt.
     if (value?.connected) googleConnectionError = '';
     applyGoogleStatus(value);
+    configRequested = true;
+    await refreshConfig({ connectionVersion: version });
   } catch (error) {
-    if (version !== googleConnectionVersion) return;
+    if (version !== googleConnectionVersion || requestVersion !== googleStatusRequestVersion) return;
     googleConnectionError ||= cleanError(error); renderGoogleSettings();
+    if (!configRequested) {
+      try { await refreshConfig({ connectionVersion: version }); }
+      catch { /* Keep the original account error visible; local history is intact. */ }
+    }
+  } finally {
+    if (version === googleConnectionVersion && requestVersion === googleStatusRequestVersion) {
+      accountRefreshing = false; renderGoogleSettings();
+      if (review) refreshOpenGoogleReview();
+    }
   }
-  if (review) refreshOpenGoogleReview();
 }
 async function changeGoogleConnection(action) {
-  if (googleExecuting || (googleConnectionBusy && action !== 'cancel')) return;
+  if (googleExecuting || backendConnecting || (action !== 'cancel' && (googleConnectionBusy || meetingWorkActive()))) return;
   const method = { connect: 'connectGoogle', cancel: 'cancelGoogleConnect', disconnect: 'disconnectGoogle' }[action];
   if (!bridge?.[method]) return;
   const version = ++googleConnectionVersion;
-  googleConnectionBusy = action !== 'cancel';
+  ++googleStatusRequestVersion; ++configRequestVersion;
+  accountRefreshing = false;
+  googleConnectionBusy = true;
+  googleConnectionAction = action;
+  let connectionSucceeded = false;
   googleConnectionError = '';
   googleStatus.connecting = action === 'connect';
-  renderGoogleSettings(); refreshOpenGoogleReview();
+  updateUI(); refreshOpenGoogleReview();
   try {
     const value = await bridge[method]();
     if (version !== googleConnectionVersion) return;
     applyGoogleStatus(value);
+    connectionSucceeded = true;
   } catch (error) {
     if (version !== googleConnectionVersion) return;
     googleConnectionError = cleanError(error);
   } finally {
     if (version === googleConnectionVersion) {
-      googleConnectionBusy = false; googleStatus.connecting = false;
-      renderGoogleSettings(); refreshOpenGoogleReview();
+      try { await refreshConfig({ connectionVersion: version, allowDuringGoogleConnect: true, enableAI: action === 'connect' && connectionSucceeded }); }
+      catch (error) { if (version === googleConnectionVersion) googleConnectionError ||= cleanError(error); }
+      if (version === googleConnectionVersion) {
+        googleConnectionBusy = false; googleConnectionAction = ''; googleStatus.connecting = false;
+        updateUI(); refreshOpenGoogleReview();
+      }
     }
   }
 }
@@ -790,8 +828,7 @@ window.addEventListener('beforeunload', () => {
   if (audioTest?.capture) void audioTest.capture.cleanup().catch(() => {});
   persist(); if (capture) void capture.stop();
 });
-try { await refreshConfig(); await bridge.panelReady?.(); }
+try { await refreshGoogleStatus({ review: false }); await bridge.panelReady?.(); }
 catch (error) { showError(cleanError(error)); }
-void refreshGoogleStatus();
 window.addEventListener('focus', () => { if (!googleExecuting) void refreshGoogleStatus(); });
 persist(); renderAll(); switchTab(activeTab);

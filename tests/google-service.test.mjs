@@ -10,6 +10,7 @@ const CALENDAR_SCOPE = 'https://www.googleapis.com/auth/calendar.events.owned';
 const SCOPE = `openid email ${EMAIL_SCOPE} ${CALENDAR_SCOPE}`;
 const ACCOUNT = { sub: '12345678901234567890', email: 'owner@example.com' };
 const NOW = Date.parse('2026-11-30T20:00:00Z');
+const idToken = (account = ACCOUNT, claims = {}) => [Buffer.from(JSON.stringify({ alg: 'RS256', kid: 'synthetic-key' })).toString('base64url'), Buffer.from(JSON.stringify({ iss: 'https://accounts.google.com', aud: CLIENT, sub: account.sub, email: account.email, email_verified: true, iat: NOW / 1000, exp: NOW / 1000 + 3600, ...claims })).toString('base64url'), 'synthetic-signature'].join('.');
 const EMAIL = { requestId: 'email-request-00000001', accountEmail: ACCOUNT.email, to: ['person@example.com'], subject: 'Meeting follow-up · 你好', body: 'Thanks for meeting.\nPlease review the notes.' };
 const EVENT = { requestId: 'calendar-request-000001', accountEmail: ACCOUNT.email, title: 'Project review', description: 'Review the updated prototype with our team.', start: '2026-12-01T13:00:00-08:00', end: '2026-12-01T13:30:00-08:00', timeZone: 'America/Los_Angeles' };
 const json = (value, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json' } });
@@ -34,7 +35,7 @@ async function login({ scopes = SCOPE, profile = { ...ACCOUNT, email_verified: t
     callbackResponse = localRequest(callback); await callbackResponse;
   }, fetchImpl: async (url, request) => {
     calls.push({ url, request });
-    if (url === 'https://oauth2.googleapis.com/token') return json({ access_token: 'new-access-token', refresh_token: 'new-refresh-token', token_type: 'Bearer', expires_in: 3600, scope: scopes, ...token });
+    if (url === 'https://oauth2.googleapis.com/token') return json({ access_token: 'new-access-token', refresh_token: 'new-refresh-token', id_token: idToken(profile), token_type: 'Bearer', expires_in: 3600, scope: scopes, ...token });
     if (url === 'https://openidconnect.googleapis.com/v1/userinfo') return json(profile);
     throw new Error('Unexpected Google URL');
   } });
@@ -122,6 +123,71 @@ test('partial Google consent exposes only granted capabilities; identity and ver
   await assert.rejects(login({ storage: deniedStore, scopes: `openid email ${EMAIL_SCOPE}`, profile: { ...ACCOUNT, email_verified: false } }), { code: 'oauth_failed' });
   assert.equal(deniedStore.value(), null);
   await assert.rejects(login({ scopes: `${EMAIL_SCOPE} ${CALENDAR_SCOPE}` }), { code: 'permissions_missing' });
+  const identityOnly = await login({ scopes: 'openid email' });
+  assert.equal(identityOnly.status.connected, true);
+  assert.deepEqual(identityOnly.status.capabilities, { sendEmail: false, addCalendarEvent: false });
+  assert.deepEqual(await identityOnly.instance.getBackendCredential(), { idToken: idToken(ACCOUNT), accountEmail: ACCOUNT.email });
+  assert.doesNotMatch(JSON.stringify(identityOnly.status), /idToken|synthetic-signature/);
+});
+
+test('Google ID tokens are bound to client, issuer, verified account and expiration before storage', async () => {
+  for (const claims of [{ aud: 'another-client' }, { azp: 'another-client' }, { sub: 'another-account' }, { email: 'another@example.com' }, { email_verified: false }, { iss: 'https://attacker.example' }, { exp: NOW / 1000 - 1 }, { iat: NOW / 1000 + 3600 }]) {
+    const store = memory();
+    await assert.rejects(login({ storage: store, token: { id_token: idToken(ACCOUNT, claims) } }), { code: 'reconnect_required' });
+    assert.equal(store.value(), null);
+  }
+});
+
+test('legacy Google connections acquire an ID token with one shared refresh and preserve the delivery journal', async () => {
+  const initial = connected(); const store = memory(initial); let tokenRequests = 0; let identities = 0;
+  const instance = service({ storage: store, fetchImpl: async (url) => {
+    if (url.endsWith('/token')) { tokenRequests++; return json({ access_token: 'refreshed-access', id_token: idToken(), token_type: 'Bearer', expires_in: 3600 }); }
+    if (url.endsWith('/userinfo')) { identities++; return json({ ...ACCOUNT, email_verified: true }); }
+    throw new Error('Unexpected API request');
+  } });
+  const credentials = await Promise.all([instance.getBackendCredential(), instance.getBackendCredential(), instance.getBackendCredential()]);
+  assert.equal(tokenRequests, 1); assert.equal(identities, 1);
+  assert.ok(credentials.every((value) => value.idToken === idToken() && value.accountEmail === ACCOUNT.email));
+  assert.equal(store.value().tokens.idToken, idToken());
+  assert.deepEqual(store.value().journal, initial.journal);
+  assert.doesNotMatch(JSON.stringify(await instance.getStatus()), /idToken|synthetic-signature/);
+});
+
+test('an expired ID token triggers refresh even while the Google API access token is still valid', async () => {
+  const initial = connected(); initial.tokens.idToken = idToken(ACCOUNT, { iat: NOW / 1000 - 7200, exp: NOW / 1000 - 1 });
+  let requests = 0;
+  const instance = service({ storage: memory(initial), fetchImpl: async (url) => { requests++; return url.endsWith('/token') ? json({ access_token: 'fresh-access', id_token: idToken(), token_type: 'Bearer', expires_in: 3600 }) : json({ ...ACCOUNT, email_verified: true }); } });
+  assert.equal((await instance.getBackendCredential()).idToken, idToken());
+  assert.equal(requests, 2);
+  const missing = service({ storage: memory(connected()), fetchImpl: async (url) => url.endsWith('/token') ? json({ access_token: 'fresh-access', token_type: 'Bearer', expires_in: 3600 }) : json({ ...ACCOUNT, email_verified: true }) });
+  await assert.rejects(missing.getBackendCredential(), { code: 'reconnect_required' });
+});
+
+test('disconnect invalidates an in-flight identity refresh before it can save or return credentials', async () => {
+  const store = memory(connected()); let release; let started;
+  const refreshing = new Promise((resolve) => { started = resolve; });
+  const instance = service({ storage: store, fetchImpl: async (url) => {
+    if (url.endsWith('/token')) { started(); await new Promise((resolve) => { release = resolve; }); return json({ access_token: 'fresh-access', id_token: idToken(), token_type: 'Bearer', expires_in: 3600 }); }
+    if (url.endsWith('/userinfo')) return json({ ...ACCOUNT, email_verified: true });
+    return json({});
+  } });
+  const credential = instance.getBackendCredential(); const rejected = assert.rejects(credential, { code: 'account_changed' });
+  await refreshing;
+  await assert.rejects(instance.connect(), { code: 'busy' });
+  const logout = instance.disconnect();
+  assert.equal((await instance.getStatus()).connected, false);
+  release(); await rejected; await logout;
+  assert.equal(store.value().tokens, null); assert.equal(store.value().account, null);
+  assert.equal((await service({ storage: store }).getStatus()).connected, false);
+});
+
+test('identity migration refuses switched accounts and failed private persistence', async () => {
+  const switched = service({ storage: memory(connected()), fetchImpl: async (url) => url.endsWith('/token') ? json({ access_token: 'fresh-access', id_token: idToken(), token_type: 'Bearer', expires_in: 3600 }) : json({ sub: '999', email: 'other@example.com', email_verified: true }) });
+  await assert.rejects(switched.getBackendCredential(), { code: 'account_changed' });
+  const prior = memory(connected());
+  const locked = service({ storage: { load: prior.load, save: async () => { throw new Error('private disk diagnostic'); } }, fetchImpl: async (url) => url.endsWith('/token') ? json({ access_token: 'fresh-access', id_token: idToken(), token_type: 'Bearer', expires_in: 3600 }) : json({ ...ACCOUNT, email_verified: true }) });
+  await assert.rejects(locked.getBackendCredential(), { code: 'storage_unavailable' });
+  assert.equal(prior.value().tokens.idToken, undefined);
 });
 
 test('cancellation and timeout close OAuth listeners without altering existing connection', async () => {
@@ -162,7 +228,7 @@ test('cancellation during durable OAuth commit returns the committed account wit
   const instance = service({ storage: store, openExternal: async (authUrl) => {
     const auth = new URL(authUrl); const callback = new URL(auth.searchParams.get('redirect_uri'));
     callback.searchParams.set('state', auth.searchParams.get('state')); callback.searchParams.set('code', 'test-code'); callbackResponse = localRequest(callback).then((response) => { callbackComplete = true; return response; }); await callbackResponse;
-  }, fetchImpl: async (url) => url.endsWith('/token') ? json({ access_token: 'next-access-token', refresh_token: 'next-refresh-token', token_type: 'Bearer', expires_in: 3600, scope: SCOPE }) : json(nextAccount) });
+  }, fetchImpl: async (url) => url.endsWith('/token') ? json({ access_token: 'next-access-token', refresh_token: 'next-refresh-token', id_token: idToken(nextAccount), token_type: 'Bearer', expires_in: 3600, scope: SCOPE }) : json(nextAccount) });
   const connecting = instance.connect(); await saving; assert.equal(callbackComplete, false);
   let cancelled = false; const cancelling = instance.cancelConnect().then((status) => { cancelled = true; return status; });
   await new Promise((resolve) => setImmediate(resolve)); assert.equal(cancelled, false);

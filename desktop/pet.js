@@ -56,7 +56,7 @@ function renderStatus() {
   demo.disabled = Boolean(busy || status.recording || status.transcribing);
   demo.textContent = importing ? 'Opening transcript…' : 'Demo the workflow';
   record.dataset.recording = String(status.recording);
-  statusLabel.textContent = commandError || (status.connectingBackend ? 'Connecting to Pip backend' : preparing ? 'Preparing microphone and audio' : stopping ? 'Finishing recording' : status.audioTesting ? 'Audio test in progress' : importing ? 'Choose a transcript to try the workflow' : status.recording ? 'Recording · click Pip for notes' : status.transcribing ? 'Preparing transcript' : status.pendingCount ? `${status.pendingCount} ${status.pendingCount === 1 ? 'task' : 'tasks'} to review` : status.hasUnsavedAudio ? 'Recording ready to review' : 'Click Pip to open notes');
+  statusLabel.textContent = commandError || (status.connectingBackend ? 'Connecting Pip' : preparing ? 'Preparing microphone and audio' : stopping ? 'Finishing recording' : status.audioTesting ? 'Audio test in progress' : importing ? 'Choose a transcript to try the workflow' : status.recording ? 'Recording · click Pip for notes' : status.transcribing ? 'Preparing transcript' : status.pendingCount ? `${status.pendingCount} ${status.pendingCount === 1 ? 'task' : 'tasks'} to review` : status.hasUnsavedAudio ? 'Recording ready to review' : 'Click Pip to open notes');
   statusLabel.classList.toggle('error', Boolean(commandError));
   document.querySelector('#recording-light').hidden = !status.recording;
   pet.setAttribute('aria-label', `${status.recording ? 'Recording in progress. ' : ''}Open Pip notes. Drag to move; arrow keys also move Pip.`);

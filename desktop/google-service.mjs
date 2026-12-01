@@ -48,8 +48,7 @@ function capabilities(scopes = []) { return { sendEmail: scopes.includes(GMAIL_S
 function parseScopes(value) {
   if (typeof value !== 'string' || value.length > 10000) throw fail('permissions_missing');
   const scopes = [...new Set(value.split(/\s+/).filter(Boolean).map((scope) => scope === 'https://www.googleapis.com/auth/userinfo.email' ? 'email' : scope))];
-  const access = capabilities(scopes);
-  if (!scopes.includes('openid') || !scopes.includes('email') || (!access.sendEmail && !access.addCalendarEvent)) throw fail('permissions_missing');
+  if (!scopes.includes('openid') || !scopes.includes('email')) throw fail('permissions_missing');
   return scopes.filter((scope) => SCOPES.includes(scope));
 }
 function safeCalendarLink(value) {
@@ -82,6 +81,22 @@ export function createGoogleService({ clientId = '', clientSecret, storage, open
   if (clientSecret !== undefined && (typeof clientSecret !== 'string' || !clientSecret.length || clientSecret.length > 2048 || /[\s\x00-\x1f\x7f]/.test(clientSecret))) throw fail('not_configured');
   const configured = typeof clientId === 'string' && /^[A-Za-z0-9_-]{5,250}\.apps\.googleusercontent\.com$/.test(clientId);
   let state; let loading; let authSession; let activeAction = false;
+  let refreshing; let accountGeneration = 0; let disconnecting = false;
+
+  // These tokens arrive over Google's authenticated token endpoint and are
+  // bound to its verified userinfo response. The backend independently checks
+  // Google's RS256 signature before accepting an AI request.
+  function idClaims(value, account, allowExpired = false) {
+    try {
+      if (typeof value !== 'string' || value.length > 16384 || !/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/u.test(value)) throw new Error();
+      const [encodedHeader, encodedClaims] = value.split('.');
+      const header = JSON.parse(Buffer.from(encodedHeader, 'base64url').toString('utf8'));
+      const claims = JSON.parse(Buffer.from(encodedClaims, 'base64url').toString('utf8'));
+      const audience = Array.isArray(claims.aud) && claims.aud.length === 1 ? claims.aud[0] : claims.aud;
+      if (header.alg !== 'RS256' || !['https://accounts.google.com', 'accounts.google.com'].includes(claims.iss) || audience !== clientId || (claims.azp !== undefined && claims.azp !== clientId) || claims.sub !== account?.sub || typeof claims.email !== 'string' || claims.email.toLowerCase() !== account.email.toLowerCase() || claims.email_verified !== true || !Number.isFinite(claims.iat) || !Number.isFinite(claims.exp) || claims.iat > now() / 1000 + 60 || claims.exp <= claims.iat || (!allowExpired && claims.exp <= now() / 1000)) throw new Error();
+      return claims;
+    } catch { throw fail('reconnect_required'); }
+  }
 
   async function save() {
     try { await storage.save(clone(state)); } catch { throw fail('storage_unavailable'); }
@@ -105,7 +120,7 @@ export function createGoogleService({ clientId = '', clientSecret, storage, open
   }
   function status() {
     const access = capabilities(state?.tokens?.scopes);
-    return { configured, connected: Boolean(configured && state?.account && state?.tokens && (access.sendEmail || access.addCalendarEvent)), connecting: Boolean(authSession), email: state?.account?.email || null, capabilities: access };
+    return { configured, connected: Boolean(configured && !disconnecting && state?.account && state?.tokens && state.tokens.scopes.includes('openid') && state.tokens.scopes.includes('email')), connecting: Boolean(authSession), email: disconnecting ? null : state?.account?.email || null, capabilities: disconnecting ? capabilities() : access };
   }
   async function getStatus() { await load(); return status(); }
 
@@ -152,7 +167,7 @@ export function createGoogleService({ clientId = '', clientSecret, storage, open
 
   async function connect() {
     if (!configured) throw fail('not_configured');
-    if (activeAction || authSession) throw fail('busy');
+    if (activeAction || authSession || refreshing || disconnecting) throw fail('busy');
     if (typeof openExternal !== 'function') throw fail('oauth_failed');
     const session = { abort: new AbortController(), close: () => {} };
     session.finished = new Promise((resolve) => { session.finish = resolve; });
@@ -200,6 +215,7 @@ export function createGoogleService({ clientId = '', clientSecret, storage, open
       const exchanged = await tokenRequest({ grant_type: 'authorization_code', code, code_verifier: verifier, redirect_uri: redirectUri }, session.abort.signal);
       const scopes = parseScopes(exchanged.scope);
       const account = await identity(exchanged.access_token, session.abort.signal);
+      idClaims(exchanged.id_token, account);
       const refreshToken = exchanged.refresh_token || (state.account?.sub === account.sub ? state.tokens?.refreshToken : null);
       if (!validToken(refreshToken)) throw fail('oauth_failed');
       if (session.abort.signal.aborted || authSession !== session) throw fail(session.abort.signal.reason === 'timeout' ? 'oauth_timeout' : 'oauth_cancelled');
@@ -207,8 +223,9 @@ export function createGoogleService({ clientId = '', clientSecret, storage, open
       // second, fallible rollback write could otherwise disagree with disk.
       session.committing = true; clearTimeout(timer);
       const previous = clone(state);
-      state.account = account; state.tokens = { accessToken: exchanged.access_token, refreshToken, expiresAt: now() + exchanged.expires_in * 1000, scopes };
+      state.account = account; state.tokens = { accessToken: exchanged.access_token, refreshToken, idToken: exchanged.id_token, expiresAt: now() + exchanged.expires_in * 1000, scopes };
       try { await save(); } catch (error) { state = previous; throw error; }
+      accountGeneration += 1;
       if (session.callbackResponse && !session.callbackResponse.destroyed) callbackPage(session.callbackResponse, 200, 'Google is connected. Return to Pip to review your email or calendar action.');
       return { ...status(), connecting: false };
     } catch (error) {
@@ -220,32 +237,61 @@ export function createGoogleService({ clientId = '', clientSecret, storage, open
   }
   async function cancelConnect() { if (authSession) { const session = authSession; if (!session.committing) session.abort.abort(); await session.finished; } await load(); return status(); }
   async function disconnect() {
-    if (activeAction) throw fail('busy');
+    if (activeAction || disconnecting) throw fail('busy');
+    disconnecting = true; accountGeneration += 1;
+    try {
     if (authSession) { const session = authSession; if (!session.committing) session.abort.abort(); await session.finished; }
+    if (refreshing) await refreshing.catch(() => {});
     await load();
     const token = state.tokens?.refreshToken || state.tokens?.accessToken;
     const previous = clone(state); state.account = null; state.tokens = null;
     try { await save(); } catch (error) { state = previous; throw error; }
     if (token) { try { await request(ENDPOINTS.revoke, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ token }).toString() }); } catch {} }
     return { ...status(), connecting: false };
+    } finally { disconnecting = false; }
   }
 
-  async function accessToken(expectedEmail, capability) {
+  async function accessToken(expectedEmail, capability, requireIdentity = false) {
     if (!configured) throw fail('not_configured');
+    if (authSession || disconnecting) throw fail('busy');
     if (!state.account || !state.tokens) throw fail('not_connected');
     if (state.account.email.toLowerCase() !== expectedEmail.toLowerCase()) throw fail('account_changed');
-    if (!capabilities(state.tokens.scopes)[capability]) throw fail('permissions_missing');
-    if (state.tokens.expiresAt <= now() + 60000) {
-      const renewed = await tokenRequest({ grant_type: 'refresh_token', refresh_token: state.tokens.refreshToken }, undefined, true);
-      const scopes = parseScopes(renewed.scope || state.tokens.scopes.join(' '));
-      const account = await identity(renewed.access_token);
-      if (account.sub !== state.account.sub || account.email !== state.account.email) throw fail('account_changed');
-      const previous = state.tokens;
-      state.tokens = { accessToken: renewed.access_token, refreshToken: validToken(renewed.refresh_token) ? renewed.refresh_token : state.tokens.refreshToken, expiresAt: now() + renewed.expires_in * 1000, scopes };
-      try { await save(); } catch (error) { state.tokens = previous; throw error; }
-      if (!capabilities(scopes)[capability]) throw fail('permissions_missing');
+    if (capability && !capabilities(state.tokens.scopes)[capability]) throw fail('permissions_missing');
+    const generation = accountGeneration;
+    const expectedSub = state.account.sub;
+    let identityFresh = false;
+    try { identityFresh = idClaims(state.tokens.idToken, state.account).exp * 1000 > now() + 60000; } catch {}
+    if (refreshing || state.tokens.expiresAt <= now() + 60000 || (requireIdentity && !identityFresh)) {
+      if (!refreshing) {
+        refreshing = (async () => {
+          const priorTokens = state.tokens;
+          const renewed = await tokenRequest({ grant_type: 'refresh_token', refresh_token: priorTokens.refreshToken }, undefined, true);
+          const scopes = parseScopes(renewed.scope || priorTokens.scopes.join(' '));
+          const account = await identity(renewed.access_token);
+          if (accountGeneration !== generation || disconnecting || account.sub !== expectedSub || account.email !== state.account?.email) throw fail('account_changed');
+          const nextIdToken = renewed.id_token ?? priorTokens.idToken;
+          if (renewed.id_token !== undefined) idClaims(renewed.id_token, account);
+          const previous = state.tokens;
+          state.tokens = { accessToken: renewed.access_token, refreshToken: validToken(renewed.refresh_token) ? renewed.refresh_token : priorTokens.refreshToken, expiresAt: now() + renewed.expires_in * 1000, scopes, ...(nextIdToken ? { idToken: nextIdToken } : {}) };
+          try { await save(); } catch (error) { state.tokens = previous; throw error; }
+          if (accountGeneration !== generation || disconnecting) throw fail('account_changed');
+        })().finally(() => { refreshing = undefined; });
+      }
+      await refreshing;
     }
+    if (accountGeneration !== generation || disconnecting || state.account?.sub !== expectedSub || state.account?.email.toLowerCase() !== expectedEmail.toLowerCase()) throw fail('account_changed');
+    if (capability && !capabilities(state.tokens.scopes)[capability]) throw fail('permissions_missing');
+    if (requireIdentity) idClaims(state.tokens.idToken, state.account);
     return state.tokens.accessToken;
+  }
+  async function getBackendCredential() {
+    await load();
+    if (!state.account) throw fail('not_connected');
+    const generation = accountGeneration;
+    const accountEmail = state.account.email;
+    await accessToken(accountEmail, null, true);
+    if (generation !== accountGeneration || disconnecting || state.account?.email !== accountEmail || !state.tokens?.idToken) throw fail('account_changed');
+    return { idToken: state.tokens.idToken, accountEmail };
   }
   function result(entry) { return { ok: true, status: 'completed', requestId: entry.requestId, providerId: entry.providerId, accountEmail: entry.accountEmail, ...(entry.url ? { url: entry.url } : {}) }; }
   function httpError(statusCode) { return fail(statusCode === 401 ? 'reconnect_required' : statusCode === 403 ? 'permissions_missing' : statusCode === 429 ? 'google_rate_limited' : 'google_rejected'); }
@@ -321,5 +367,5 @@ export function createGoogleService({ clientId = '', clientSecret, storage, open
       return result(entry);
     } finally { activeAction = false; }
   }
-  return { getStatus, connect, cancelConnect, disconnect, sendEmail: (payload) => execute('email', payload), addCalendarEvent: (payload) => execute('calendar', payload) };
+  return { getStatus, connect, cancelConnect, disconnect, getBackendCredential, sendEmail: (payload) => execute('email', payload), addCalendarEvent: (payload) => execute('calendar', payload) };
 }

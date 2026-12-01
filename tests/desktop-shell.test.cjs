@@ -82,6 +82,7 @@ function shell({ platform = 'darwin', isPackaged = false, getSources = async () 
     }
     petWindow = fakeWindow(PET_URL); panelWindow = fakeWindow(PANEL_URL);
     backendConnection = { ...backendConnection, accessCode: initialAccessCode };
+    backendAuthMode = initialAccessCode ? 'code' : 'google';
     loadBackendModule = mockBackendModule;
     loadGoogleModules = mockGoogleModules;
     registerIPC(); configurePermissions();
@@ -364,7 +365,7 @@ test('a verified backend connection is encrypted, persisted privately, restored,
   assert.equal(result.backendSaved, true);
   assert.equal(JSON.stringify(result).includes(connection.accessCode), false);
   assert.equal(backendCalls.length, 1, 'connection is checked once before saving');
-  assert.equal(fileWrites.length, 1);
+  assert.equal(fileWrites.length, 2);
   assert.equal(fileWrites[0].options.mode, 0o600);
   assert.equal(fileWrites[0].options.flag, 'wx');
   const saved = files.get('/tmp/pip-shell-test/backend-connection.json');
@@ -612,4 +613,80 @@ test('preload exposes Google operations through their specific IPC channels only
   for (const method of ['getGoogleStatus', 'connectGoogle', 'cancelGoogleConnect', 'disconnectGoogle', 'sendGoogleEmail', 'addGoogleCalendarEvent']) await bridge[method]({ marker: method });
   assert.deepEqual(sent.map((item) => item.channel), ['pip:google-status', 'pip:google-connect', 'pip:google-cancel-connect', 'pip:google-disconnect', 'pip:google-send-email', 'pip:google-add-calendar-event']);
   assert.equal(bridge.openExternal, undefined);
+  assert.equal(bridge.getBackendCredential, undefined);
+});
+
+test('Google sign-in configures the built-in AI backend without a code, including identity-only consent', async () => {
+  const status = { configured: true, connected: true, connecting: false, email: 'reviewer@example.com', capabilities: { sendEmail: false, addCalendarEvent: false } };
+  let credentials = 0;
+  const { handlers, panel, backendCalls, context } = shell({
+    accessCode: 'legacy-owner-code',
+    googleMethods: { getStatus: async () => status, getBackendCredential: async () => { credentials++; return { idToken: 'header.payload.synthetic-signature', accountEmail: status.email }; } },
+    fetchConfig: async (connection) => {
+      assert.equal(connection.baseUrl, 'https://tcfmjrlfhjbvczycoyxu.supabase.co/functions/v1/pip-api');
+      assert.equal(connection.accessCode, undefined);
+      assert.equal((await connection.credentialProvider()).accountEmail, status.email);
+      return { aiConfigured: true, analysisModel: 'gpt-4o-mini', transcriptionModel: 'gpt-transcribe' };
+    },
+  });
+  vm.runInContext("backendAuthMode = 'google'; backendConnection.baseUrl = 'https://owner-custom.example.test'", context);
+  const result = await handlers.get('pip:get-config')(panel);
+  assert.equal(result.backendAuth, 'google'); assert.equal(result.backendEmail, status.email);
+  assert.equal(result.backendConnected, true); assert.equal(result.aiConfigured, true);
+  assert.equal(credentials, 1); assert.equal(backendCalls.length, 1);
+  assert.doesNotMatch(JSON.stringify(result), /synthetic-signature|legacy-owner-code|idToken/);
+});
+
+test('Google logout suppresses saved owner codes across restart and ignores stale AI-ready responses', async () => {
+  let connected = true; let finish; let requested;
+  const requestStarted = new Promise((resolve) => { requested = resolve; });
+  const status = () => ({ configured: true, connected, connecting: false, email: connected ? 'owner@example.com' : null, capabilities: {} });
+  const instance = shell({ accessCode: 'saved-legacy-code', googleMethods: {
+    getStatus: async () => status(), disconnect: async () => { connected = false; return status(); },
+  }, fetchConfig: async () => { requested(); return new Promise((resolve) => { finish = resolve; }); } });
+  vm.runInContext("backendAuthMode = 'google'", instance.context);
+  const pending = instance.handlers.get('pip:get-config')(instance.panel);
+  await requestStarted;
+  await instance.handlers.get('pip:google-disconnect')(instance.panel);
+  assert.deepEqual(JSON.parse(instance.files.get('/tmp/pip-shell-test/backend-auth.json')), { authMode: 'google' });
+  finish({ aiConfigured: true, analysisModel: 'a', transcriptionModel: 't' });
+  const stale = await pending;
+  assert.equal(stale.backendConnected, false); assert.equal(stale.backendAuth, 'none'); assert.equal(stale.backendEmail, null);
+  vm.runInContext("backendAuthMode = 'code'", instance.context);
+  await vm.runInContext('loadBackendAuthMode()', instance.context);
+  const result = await instance.handlers.get('pip:get-config')(instance.panel);
+  assert.equal(result.backendSaved, true); assert.equal(result.backendAuth, 'none'); assert.equal(result.aiConfigured, false);
+  assert.equal(instance.backendCalls.length, 1, 'logout must not try the saved legacy code');
+});
+
+test('a legacy code alone does not enable AI on a fresh install and Advanced Connect explicitly selects it', async () => {
+  const instance = shell({ accessCode: 'saved-legacy-code' });
+  await vm.runInContext('loadBackendAuthMode()', instance.context);
+  assert.equal((await instance.handlers.get('pip:get-config')(instance.panel)).backendAuth, 'none');
+  assert.equal(instance.backendCalls.length, 0);
+  const configured = await instance.handlers.get('pip:connect-backend')(instance.panel, { baseUrl: 'http://127.0.0.1:4174', accessCode: 'explicit-owner-code' });
+  assert.equal(configured.backendAuth, 'code'); assert.equal(configured.backendEmail, null);
+  assert.deepEqual(JSON.parse(instance.files.get('/tmp/pip-shell-test/backend-auth.json')), { authMode: 'code' });
+  await vm.runInContext('loadBackendAuthMode()', instance.context);
+  assert.equal((await instance.handlers.get('pip:get-config')(instance.panel)).backendAuth, 'code');
+});
+
+test('AI results are rejected if their Google account changes while the request is running', async () => {
+  let email = 'first@example.com'; let release; let started;
+  const waiting = new Promise((resolve) => { started = resolve; });
+  const instance = shell({ googleMethods: { getStatus: async () => ({ configured: true, connected: true, connecting: false, email, capabilities: {} }) } });
+  instance.context.waitForBackend = async () => { started(); await new Promise((resolve) => { release = resolve; }); return { mode: 'ai', tasks: [] }; };
+  vm.runInContext(`loadBackendModule = async () => ({ createBackendClient: () => ({ analyze: waitForBackend }) })`, instance.context);
+  const pending = vm.runInContext("runBackendRequest('analyze', {transcript:'A synthetic transcript for testing.'})", instance.context);
+  const rejected = assert.rejects(pending, /sign-in changed/);
+  await waiting; email = 'second@example.com'; release(); await rejected;
+});
+
+test('Google account changes wait for active meeting work while cancellation remains available', async () => {
+  const instance = shell();
+  await instance.handlers.get('pip:set-status')(instance.panel, { recording: true, phase: 'recording', transcribing: false, pendingCount: 0 });
+  for (const operation of ['connect', 'disconnect']) await assert.rejects(instance.handlers.get(`pip:google-${operation}`)(instance.panel), /in progress/);
+  assert.deepEqual(instance.googleCalls, []);
+  await instance.handlers.get('pip:google-cancel-connect')(instance.panel);
+  assert.deepEqual(instance.googleCalls.map((entry) => entry.method), ['cancelConnect']);
 });

@@ -1,6 +1,11 @@
 const MAX_AUDIO_BYTES = 24 * 1024 * 1024;
 const ERRORS = {
   invalid_access_code: [401, 'Connect Pip with a valid backend connection code.'],
+  google_auth_required: [401, 'Sign in to Google again to use Pip AI.'],
+  google_auth_unavailable: [503, 'Google sign-in verification is temporarily unavailable. Try again shortly.'],
+  account_blocked: [403, 'This account cannot use the Pip AI demo. Contact the project owner.'],
+  daily_quota: [429, 'The daily Pip AI demo allowance has been reached. Try again tomorrow.'],
+  service_quota: [429, 'The Pip AI demo allowance has been reached. Contact the project owner.'],
   not_configured: [503, 'The backend owner has not configured the AI service yet.'],
   rate_limited: [429, 'The backend request limit was reached. Please wait a minute.'],
   demo_quota: [429, 'This demo connection has used its request allowance. Ask the backend owner for a new code.'],
@@ -58,7 +63,7 @@ async function limitedBody(request, max) {
 async function tokenDigest(token) { return [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(token)))].map((byte) => byte.toString(16).padStart(2, '0')).join(''); }
 
 /** Injected RPC/providers make the security boundary testable without a cloud account. */
-export function createPipHandler({ rpc, analyze, transcribe, validateAudio }) {
+export function createPipHandler({ rpc, analyze, transcribe, validateAudio, verifyGoogleIdToken }) {
   return async function handler(request) {
     let lease;
     try {
@@ -66,10 +71,24 @@ export function createPipHandler({ rpc, analyze, transcribe, validateAudio }) {
       if (path === '/health' && request.method === 'GET') return json({ ok: true, service: 'pip-backend' });
       if (request.headers.has('origin')) return failure('forbidden');
       if (!['/v1/config', '/v1/analyze', '/v1/transcribe'].includes(path) || request.method !== (path === '/v1/config' ? 'GET' : 'POST')) return failure('not_found');
-      const bearer = request.headers.get('authorization')?.match(/^Bearer ([A-Za-z0-9_-]{32,200})$/)?.[1];
-      if (!bearer) return failure('invalid_access_code');
-      const hash = await tokenDigest(bearer);
-      const initial = await rpc('pip_backend_authorize', { p_token_hash: hash, p_consume: false });
+      const authMode = request.headers.get('x-pip-auth');
+      let authorize;
+      if (authMode !== null) {
+        if (authMode !== 'google') return failure('google_auth_required');
+        const bearer = request.headers.get('authorization')?.match(/^Bearer ([A-Za-z0-9_.-]{1,16384})$/)?.[1];
+        if (!bearer) return failure('google_auth_required');
+        if (typeof verifyGoogleIdToken !== 'function') return failure('backend_error');
+        let identity;
+        try { identity = await verifyGoogleIdToken(bearer); } catch (error) { return failure(error?.code === 'google_auth_unavailable' ? 'google_auth_unavailable' : 'google_auth_required'); }
+        if (!identity || typeof identity.sub !== 'string' || typeof identity.email !== 'string') return failure('google_auth_required');
+        authorize = (consume) => rpc('pip_backend_authorize_google', { p_subject: identity.sub, p_email: identity.email, p_consume: consume });
+      } else {
+        const bearer = request.headers.get('authorization')?.match(/^Bearer ([A-Za-z0-9_-]{32,200})$/)?.[1];
+        if (!bearer) return failure('invalid_access_code');
+        const hash = await tokenDigest(bearer);
+        authorize = (consume) => rpc('pip_backend_authorize', { p_token_hash: hash, p_consume: consume });
+      }
+      const initial = await authorize(false);
       if (!initial?.ok) return failure(initial?.code || 'invalid_access_code');
       if (path === '/v1/config') return json({ aiConfigured: Boolean(initial.aiConfigured), analysisModel: initial.analysisModel, transcriptionModel: initial.transcriptionModel });
       if (!initial.aiConfigured) return failure('not_configured');
@@ -87,7 +106,7 @@ export function createPipHandler({ rpc, analyze, transcribe, validateAudio }) {
         audio = (await limitedBody(request, MAX_AUDIO_BYTES)).buffer;
         try { validateAudio(audio, 'audio/wav'); } catch { return failure('invalid_request'); }
       }
-      const access = await rpc('pip_backend_authorize', { p_token_hash: hash, p_consume: true });
+      const access = await authorize(true);
       if (!access?.ok) return failure(access?.code || 'invalid_access_code');
       lease = access.requestId;
       if (!access.aiConfigured || !access.apiKey) return failure('not_configured');
@@ -107,7 +126,7 @@ export function createSupabaseRpc({ projectUrl, serviceRoleKey, fetchImpl = fetc
   if (url.protocol !== 'https:' && !['127.0.0.1', 'localhost', 'kong'].includes(url.hostname)) throw new Error('Use a Supabase HTTPS project URL.');
   if (!serviceRoleKey) throw new Error('Supabase service credentials are unavailable.');
   return async (name, parameters) => {
-    if (!['pip_backend_authorize', 'pip_backend_release'].includes(name)) throw new Error('Unsupported backend RPC.');
+    if (!['pip_backend_authorize', 'pip_backend_authorize_google', 'pip_backend_release'].includes(name)) throw new Error('Unsupported backend RPC.');
     const response = await fetchImpl(`${url.origin}/rest/v1/rpc/${name}`, { method: 'POST', headers: { apikey: serviceRoleKey, Authorization: `Bearer ${serviceRoleKey}`, 'Content-Type': 'application/json' }, body: JSON.stringify(parameters), signal: AbortSignal.timeout(10000), redirect: 'error' });
     if (!response.ok) throw new Error('Backend authorization storage is unavailable.');
     return await response.json();

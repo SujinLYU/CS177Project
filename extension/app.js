@@ -1,6 +1,6 @@
 import { analyzeTranscript, MAX_TRANSCRIPT_LENGTH } from './lib/analyzer.mjs';
 import { SAMPLE_TRANSCRIPT } from './lib/sample.mjs';
-import { approveTask, prepareApprovedDraft, dismissTask } from './lib/workflow.mjs';
+import { approveTask, simulateApprovedTask, getTaskAction, dismissTask } from './lib/workflow.mjs';
 
 const $ = (selector) => document.querySelector(selector);
 const escapeHTML = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -50,7 +50,7 @@ function loadState() {
     if (!a.actionItems.every((item) => item && typeof item.title === 'string' && typeof item.owner === 'string')) return initialState();
     if (!a.tasks.every((task) => task && ['email', 'schedule', 'update', 'document'].includes(task.type) && ['suggested', 'approved', 'completed', 'dismissed'].includes(task.status) && ['id', 'title', 'description', 'owner', 'evidence', 'draft'].every((k) => typeof task[k] === 'string') && Number.isFinite(task.estimateMinutes) && (task.status !== 'completed' || typeof task.result?.text === 'string'))) return initialState();
     if (!raw.activity.every((event) => event && ['title', 'detail', 'at'].every((k) => typeof event[k] === 'string'))) return initialState();
-    // A browser closing during preparation must never resume execution implicitly.
+    // Closing a review must never complete an action implicitly, even in the demo.
     a.tasks = a.tasks.map((task) => task.status === 'approved' ? { ...task, status: 'suggested', approvedAt: undefined, approvedDraft: undefined } : task);
     return raw;
   } catch { return initialState(); }
@@ -93,9 +93,9 @@ function render() {
     ? (pending.length ? `${pending.length} little thing${pending.length === 1 ? '' : 's'} to review.` : 'A little more headspace.')
     : (pending.length ? `I picked up ${pending.length} little thing${pending.length === 1 ? '' : 's'}<br>so you don’t have to.` : 'A little more room<br>for the big picture.');
   $('#hero-description').textContent = pending.length
-    ? (isSidePanel ? 'Check the source, edit the draft, and approve when you’re ready.' : 'A few follow-ups, all in one place. Take a look, make them yours, and let me prepare the drafts.')
-    : completed.length ? 'Your approved drafts are ready. Copy or download them whenever you’re ready to take the next step.' : 'Bring me your meeting notes. We’ll find the follow-ups together.';
-  $('#review-next').innerHTML = `${pending.length ? 'Let’s take a look' : completed.length ? 'See your drafts' : 'Add a meeting'} ${icon('arrow')}`;
+    ? 'Your emails, meeting details, and updates are ready to edit. Review each one, then try its one-click demo action.'
+    : completed.length ? 'Your reviewed tasks are saved here. Revisit the demo results or copy the content whenever you need it.' : 'Bring me your meeting notes. We’ll find the follow-ups together.';
+  $('#review-next').innerHTML = `${pending.length ? 'Let’s take a look' : completed.length ? 'See reviewed tasks' : 'Add a meeting'} ${icon('arrow')}`;
   $('#pet-bubble').textContent = pending.length ? `${pending.length} little thing${pending.length === 1 ? '' : 's'} in my pocket.` : 'A little more headspace. 🌱';
   $('#meeting-title').textContent = state.analysis.title;
   $('#summary-list').innerHTML = state.analysis.summary.length ? state.analysis.summary.slice(0, 3).map((line) => `<li>${escapeHTML(line)}</li>`).join('') : '<li>Add meeting notes to see the context here.</li>';
@@ -116,14 +116,18 @@ function renderTasks() {
   const tasks = state.analysis.tasks.filter((task) => task.status === filter);
   if (!tasks.length) {
     const labels = {
-      suggested: ['Nothing waiting in your pocket.', state.transcript ? 'No suggestions left to review. Check your drafts or bring in another meeting.' : 'Add a meeting to let Pip pick up your little follow-ups.'],
-      completed: ['A little help starts with a review.', 'Review a task and approve its draft preparation. Your ready drafts will appear here.'],
+      suggested: ['Nothing waiting in your pocket.', state.transcript ? 'No suggestions left to review. Check your results or bring in another meeting.' : 'Add a meeting to let Pip pick up your little follow-ups.'],
+      completed: ['A little help starts with a review.', 'Review a task and try its demo action. Your saved results will appear here.'],
       dismissed: ['Nothing dismissed.', 'Suggestions you set aside will appear here. You can bring them back anytime.'],
     };
     $('#task-list').innerHTML = `<div class="empty-state"><img src="assets/pip.svg" alt=""><h3>${labels[filter][0]}</h3><p>${labels[filter][1]}</p></div>`;
     return;
   }
-  $('#task-list').innerHTML = tasks.map((task) => `<article class="task-card"><div class="task-top"><span class="task-type-icon ${escapeHTML(task.type)}">${icon(typeIcons[task.type])}</span><div class="task-title-wrap"><h3>${escapeHTML(task.title)}</h3><p class="task-description">${escapeHTML(task.description)}</p></div><span class="task-dot"></span></div><div class="task-footer"><div class="task-meta"><span class="type-label">${typeNames[task.type]}</span><span>${icon('clock')}~${task.estimateMinutes} min</span></div><button class="review-button" data-task-id="${escapeHTML(task.id)}">${task.status === 'completed' ? 'View draft' : task.status === 'dismissed' ? 'Review again' : 'Review task'} ${icon('arrow')}</button></div></article>`).join('');
+  $('#task-list').innerHTML = tasks.map((task) => {
+    const simulated = task.status === 'completed' && task.result?.kind === 'simulated-action';
+    const resultLabel = simulated ? getTaskAction(task).completedLabel : 'Draft ready';
+    return `<article class="task-card"><div class="task-top"><span class="task-type-icon ${escapeHTML(task.type)}">${icon(typeIcons[task.type])}</span><div class="task-title-wrap"><h3>${escapeHTML(task.title)}</h3><p class="task-description">${escapeHTML(task.description)}</p>${task.status === 'completed' ? `<span class="task-result-label">${escapeHTML(resultLabel)}</span>` : ''}</div><span class="task-dot"></span></div><div class="task-footer"><div class="task-meta"><span class="type-label">${typeNames[task.type]}</span><span>${icon('clock')}~${task.estimateMinutes} min</span></div><button class="review-button" data-task-id="${escapeHTML(task.id)}">${simulated ? 'View result' : task.status === 'completed' ? 'Review draft' : task.status === 'dismissed' ? 'Review again' : 'Review task'} ${icon('arrow')}</button></div></article>`;
+  }).join('');
 }
 
 function renderMeeting() {
@@ -136,7 +140,7 @@ function listOrEmpty(items, empty) {
 }
 
 function renderActivity() {
-  $('#activity-list').innerHTML = state.activity.length ? state.activity.map((event) => `<article class="activity-row"><span>${icon('check')}</span><div><strong>${escapeHTML(event.title)}</strong><p>${escapeHTML(event.detail)}</p><small>${escapeHTML(new Date(event.at).toLocaleString())}</small></div></article>`).join('') : '<div class="empty-state"><img src="assets/pip.svg" alt=""><h3>Your little wins will live here.</h3><p>Approve a draft to start. Pip records each step so you can see what happened.</p></div>';
+  $('#activity-list').innerHTML = state.activity.length ? state.activity.map((event) => `<article class="activity-row"><span>${icon('check')}</span><div><strong>${escapeHTML(event.title)}</strong><p>${escapeHTML(event.detail)}</p><small>${escapeHTML(new Date(event.at).toLocaleString())}</small></div></article>`).join('') : '<div class="empty-state"><img src="assets/pip.svg" alt=""><h3>Your little wins will live here.</h3><p>Try a task’s demo action to start. Pip records each simulated result here.</p></div>';
 }
 
 function switchView(next) {
@@ -168,9 +172,13 @@ function openReview(id) {
   const task = state.analysis.tasks.find((item) => item.id === id);
   if (!task) return;
   currentTaskId = id;
-  const ready = task.status === 'completed';
+  const simulated = task.status === 'completed' && task.result?.kind === 'simulated-action';
+  const legacyDraft = task.status === 'completed' && !simulated;
   const dismissed = task.status === 'dismissed';
-  $('#review-content').innerHTML = `<div class="dialog-heading"><div><div class="eyebrow">${ready ? 'A LITTLE THING, READY FOR YOU' : 'YOU HAVE THE FINAL SAY'}</div><h2 id="review-dialog-title">${escapeHTML(task.title)}</h2></div><button class="icon-button close-dialog" aria-label="Close dialog">×</button></div><div class="review-meta"><span>${typeNames[task.type]}</span><span>Owner: ${escapeHTML(task.owner)}</span><span>~${task.estimateMinutes} min manual effort</span></div><p class="field-label">Picked up from your meeting</p><blockquote class="source-quote">${escapeHTML(task.evidence)}</blockquote>${ready ? `<p class="field-label">Your approved draft</p><pre class="draft-output">${escapeHTML(task.result.text)}</pre><div class="review-note">Prepared locally after your approval. Nothing has been sent or scheduled.</div><div class="dialog-footer"><button class="button button-soft" id="download-draft">Download .txt</button><button class="button button-dark" id="copy-draft">Copy draft ${icon('check')}</button></div>` : dismissed ? '<div class="review-note">You dismissed this suggestion. Restore it to edit and approve a draft.</div><button class="button button-dark" id="restore-task">Bring back to my pocket</button>' : `<label class="field-label" for="draft-editor">Make the draft yours</label><textarea id="draft-editor" rows="9" maxlength="20000">${escapeHTML(task.draft)}</textarea><div class="review-note">Your approval prepares this exact text as a local draft. Fill in any bracketed placeholders before using it. External sending and scheduling are not connected.</div><div id="review-error" class="form-error" role="alert" hidden></div><div class="dialog-footer"><button class="text-button" id="dismiss-task">Not needed · dismiss</button><button class="button button-dark" id="approve-task">Approve & prepare draft ${icon('arrow')}</button></div>`}`;
+  const action = getTaskAction(task);
+  const draft = task.draft;
+  const copyButtons = '<div class="review-secondary-actions"><button class="text-button" id="copy-draft">Copy</button><button class="text-button" id="download-draft">Download .txt</button></div>';
+  $('#review-content').innerHTML = `<div class="dialog-heading"><div><div class="eyebrow">${simulated ? 'ONE LITTLE THING, DONE IN THE DEMO' : 'YOU HAVE THE FINAL SAY'}</div><h2 id="review-dialog-title">${escapeHTML(task.title)}</h2></div><button class="icon-button close-dialog" aria-label="Close dialog">×</button></div><div class="review-meta"><span>${typeNames[task.type]}</span><span>Owner: ${escapeHTML(task.owner)}</span><span class="prototype-badge">Prototype · simulated actions</span></div><p class="field-label">Picked up from your meeting</p><blockquote class="source-quote">${escapeHTML(task.evidence)}</blockquote>${simulated ? `<div class="demo-result" role="status">${icon('check')}<strong>${escapeHTML(action.completedLabel)}</strong></div><p class="field-label">${escapeHTML(action.draftLabel)}</p><pre class="draft-output">${escapeHTML(task.result.text)}</pre><p class="review-note">This was a demo action. Nothing was sent, posted, or added to an external app.</p><div class="dialog-footer task-actions">${copyButtons}<button class="button button-soft close-dialog">Done</button></div>` : dismissed ? '<div class="review-note">You dismissed this suggestion. Restore it to edit the content and try its demo action.</div><button class="button button-dark" id="restore-task">Bring back to my pocket</button>' : `${legacyDraft ? '<p class="review-note">Draft ready · saved from an earlier review. You can edit it and try the demo action below.</p>' : ''}<label class="field-label" for="draft-editor">${escapeHTML(action.draftLabel)}</label><textarea id="draft-editor" rows="9" maxlength="20000">${escapeHTML(draft)}</textarea><p class="review-note" id="demo-action-note">Edit the details, then try the button below. This prototype simulates the action; nothing is sent or added to an external app.</p><div id="review-error" class="form-error" role="alert" hidden></div><div class="dialog-footer task-actions">${copyButtons}<button class="button button-dark" id="approve-task" aria-describedby="demo-action-note">${escapeHTML(action.label)} ${icon(typeIcons[task.type])}</button></div>${legacyDraft ? '' : '<button class="text-button dismiss-review" id="dismiss-task">Not needed · dismiss</button>'}`}`;
   if (!$('#review-dialog').open) $('#review-dialog').showModal();
 }
 
@@ -248,12 +256,13 @@ $('#review-content').addEventListener('click', async (event) => {
   const task = state.analysis.tasks[index];
   if (button.id === 'approve-task') {
     try {
-      const approved = approveTask(task, $('#draft-editor').value);
-      const completed = prepareApprovedDraft(approved);
+      const reviewTask = task.status === 'completed' && task.result?.kind !== 'simulated-action' ? { ...task, status: 'suggested' } : task;
+      const approved = approveTask(reviewTask, $('#draft-editor').value);
+      const completed = simulateApprovedTask(approved);
       state.analysis.tasks[index] = completed;
-      addActivity('Draft preparation approved', task.title);
-      addActivity('Local draft ready', `${task.title} · nothing was sent or scheduled`);
-      saveState(); render(); openReview(task.id); toast('One little thing is ready. Your approved draft is prepared.');
+      const action = getTaskAction(task);
+      addActivity(action.completedLabel, `${task.title} · simulated locally; no external action`);
+      saveState(); render(); openReview(task.id); toast(action.toast);
     } catch (error) { $('#review-error').textContent = error.message; $('#review-error').hidden = false; }
   } else if (button.id === 'dismiss-task') {
     state.analysis.tasks[index] = dismissTask(task);
@@ -264,10 +273,12 @@ $('#review-content').addEventListener('click', async (event) => {
     addActivity('Suggestion restored', task.title);
     saveState(); render(); openReview(task.id);
   } else if (button.id === 'copy-draft') {
-    try { await navigator.clipboard.writeText(task.result.text); toast('Draft copied. Ready when you are.'); }
+    const text = $('#draft-editor')?.value ?? task.result?.text ?? task.draft;
+    try { await navigator.clipboard.writeText(text); toast('Content copied.'); }
     catch { toast('Clipboard access is unavailable. Download the draft or select the text to copy.'); }
   } else if (button.id === 'download-draft') {
-    const blob = new Blob([task.result.text], { type: 'text/plain;charset=utf-8' });
+    const text = $('#draft-editor')?.value ?? task.result?.text ?? task.draft;
+    const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const anchor = document.createElement('a');
     anchor.href = url;
@@ -277,11 +288,11 @@ $('#review-content').addEventListener('click', async (event) => {
     toast('Your draft download is ready.');
   }
 });
-// Keep edits when a review is closed without approving it.
+// Keep edits when a review is closed without trying its demo action.
 $('#review-dialog').addEventListener('close', () => {
   const task = state.analysis.tasks.find((item) => item.id === currentTaskId);
   const editor = $('#draft-editor');
-  if (task?.status === 'suggested' && editor) { task.draft = editor.value; saveState(); }
+  if (editor && (task?.status === 'suggested' || (task?.status === 'completed' && task.result?.kind !== 'simulated-action'))) { task.draft = editor.value; saveState(); }
 });
 $('#reset-workspace').addEventListener('click', () => {
   state = emptyState(); filter = 'suggested'; currentTaskId = null;

@@ -51,6 +51,8 @@ dialog { width: calc(100% - 20px); padding: 19px; max-height: calc(100vh - 24px)
 .field-label { font-size: 12px; }
 .source-quote { font-size: 12px; }
 .review-note, .subtle { font-size: 11px; }
+.task-result-label { font-size: 10px; }
+.review-secondary-actions .text-button, .dismiss-review { font-size: 11px; }
 .dialog-footer { gap: 12px; }
 .dialog-footer .button { font-size: 12px; }
 .toast { bottom: 18px; width: calc(100% - 32px); font-size: 12px; }

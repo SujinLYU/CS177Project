@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Pip backend setup</title><link rel="stylesheet" href="/setup.css"><script type="module" src="/setup.js"></script></head>
+<body><main>
+  <p class="eyebrow">PIP · BACKEND</p><h1>A home for your AI connection.</h1>
+  <p class="intro">Set up the service once. Pip connects here to turn meetings into transcripts and follow-ups.</p>
+  <p class="status" id="status" role="status">Loading backend settings…</p>
+  <form id="settings-form">
+    <label for="api-key">OpenAI API key</label><input id="api-key" type="password" autocomplete="new-password" spellcheck="false" maxlength="2048" placeholder="Paste your API key here">
+    <p class="hint" id="key-note">The key stays on this backend computer. It is never sent to the Pip desktop app.</p>
+    <div class="models"><div><label for="analysis-model">Analysis model</label><input id="analysis-model" value="gpt-4o-mini" maxlength="100" required spellcheck="false"></div><div><label for="transcription-model">Transcription model</label><input id="transcription-model" value="gpt-transcribe" maxlength="100" required spellcheck="false"></div></div>
+    <button id="save" type="submit">Save connection</button>
+  </form>
+  <section aria-labelledby="connect-title"><h2 id="connect-title">Connect Pip</h2><p>In Pip, open <strong>Setup & permissions → Backend</strong>. Enter this address and connection code, then connect.</p>
+    <label for="backend-url">Backend address</label><input id="backend-url" readonly spellcheck="false">
+    <label for="client-token">Connection code</label><div class="code-row"><input id="client-token" type="password" readonly autocomplete="off" spellcheck="false"><button type="button" class="secondary" id="show-code">Show</button><button type="button" class="secondary" id="copy-code">Copy</button></div>
+    <p class="hint">This code lets Pip use your backend’s AI service. Share it only with people using your demo.</p>
+    <details><summary>Replace the connection code</summary><p>Existing copies of Pip will need the new code. Your OpenAI key stays the same.</p><button type="button" class="secondary" id="rotate-code">Replace code</button></details>
+  </section>
+  <p class="footnote">This setup page is available only on this computer. The localhost address works here; connecting from another computer requires a hosted HTTPS backend. Transcripts and audio are processed in memory and are not saved by this service.</p>
+</main></body></html>

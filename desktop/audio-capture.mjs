@@ -1,5 +1,7 @@
 export const CAPTURE_SAMPLE_RATE = 16000;
 export const CAPTURE_CHUNK_SECONDS = 20;
+// One threshold for input detection, meter labels, and clearing the quiet notice.
+export const CAPTURE_SIGNAL_THRESHOLD = 0.001;
 
 function writeAscii(view, offset, value) {
   for (let index = 0; index < value.length; index++) view.setUint8(offset + index, value.charCodeAt(index));
@@ -81,9 +83,12 @@ export class MeetingCapture {
     this.starting = false;
     this.stopping = null;
     this.endedNotified = false;
+    this.microphoneSignalSeen = false;
+    this.systemSignalSeen = false;
+    this.systemQuietWarningActive = false;
   }
 
-  async start({ systemAudio = true, microphoneDeviceId } = {}) {
+  async start({ systemAudio = true, microphoneDeviceId, signal } = {}) {
     if (this.running || this.starting || this.stopping) throw new Error('A recording is already active.');
     if (!globalThis.navigator?.mediaDevices?.getUserMedia) throw new Error('Audio recording requires the Pip desktop app.');
     this.starting = true;
@@ -91,10 +96,20 @@ export class MeetingCapture {
     this.inputEndedDuringSetup = false;
     this.processorFailed = false;
     this.silenceTimer = null;
+    this.microphoneSignalSeen = false;
+    this.systemSignalSeen = false;
+    this.systemQuietWarningActive = false;
+    const checkCancelled = () => { if (signal?.aborted) throw new DOMException('Audio setup was cancelled.', 'AbortError'); };
+    // Native permission dialogs cannot be dismissed programmatically, but an
+    // abandoned setup must release inputs already granted while it waits.
+    const cancelSetup = () => { void this.cleanup().catch(() => {}); };
+    signal?.addEventListener('abort', cancelSetup, { once: true });
     try {
+      checkCancelled();
       if (globalThis.pipDesktop?.requestMicrophone && !await globalThis.pipDesktop.requestMicrophone()) {
         throw new Error('Microphone permission is off. Enable it in macOS System Settings → Privacy & Security → Microphone, then restart Pip.');
       }
+      checkCancelled();
       let microphone;
       try {
         microphone = await navigator.mediaDevices.getUserMedia({ video: false, audio: {
@@ -103,6 +118,7 @@ export class MeetingCapture {
         } });
       } catch (error) { throw captureError(error, 'Microphone'); }
       this.streams.push(microphone);
+      checkCancelled();
       this.watchTracks(microphone, 'Microphone');
       if (!microphone.getAudioTracks().some((track) => track.readyState === 'live')) throw new Error('The microphone did not provide an active audio track.');
 
@@ -110,12 +126,19 @@ export class MeetingCapture {
       if (systemAudio) {
         try {
           await globalThis.pipDesktop?.beginSystemCapture?.();
+          checkCancelled();
           system = await navigator.mediaDevices.getDisplayMedia({
             video: { frameRate: { ideal: 1, max: 1 }, width: { ideal: 16 }, height: { ideal: 16 } },
             audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
           });
-        } catch (error) { throw captureError(error, 'System audio'); }
+        } catch (error) {
+          let detail;
+          try { detail = await globalThis.pipDesktop?.getSystemCaptureError?.(); }
+          catch { /* Keep the original capture error if diagnostics are unavailable. */ }
+          throw captureError(detail ? new Error(detail) : error, 'System audio');
+        }
         this.streams.push(system);
+        checkCancelled();
         this.watchTracks(system, 'System audio');
         if (!system.getAudioTracks().some((track) => track.readyState === 'live')) {
           throw new Error('No system-audio track was granted. Enable System Audio Recording for Pip, restart it, and choose microphone + system audio again.');
@@ -128,6 +151,7 @@ export class MeetingCapture {
       this.context = new AudioContext({ sampleRate: CAPTURE_SAMPLE_RATE, latencyHint: 'interactive' });
       if (this.context.sampleRate !== CAPTURE_SAMPLE_RATE) throw new Error('The audio device could not start at 16 kHz. Try another input device.');
       await this.context.audioWorklet.addModule(new URL('./audio-worklet.js', import.meta.url));
+      checkCancelled();
       this.node = new AudioWorkletNode(this.context, 'pip-meeting-capture', {
         numberOfInputs: 2, numberOfOutputs: 1, outputChannelCount: [1],
         channelCount: 1, channelCountMode: 'explicit', processorOptions: { systemAudio },
@@ -152,18 +176,17 @@ export class MeetingCapture {
       await this.context.resume();
       // CoreAudio can grant a track and end it immediately if its permission is missing.
       await new Promise((resolve) => setTimeout(resolve, 200));
+      checkCancelled();
       if (this.processorFailed) throw new Error('The audio processor could not start. Restart Pip and try again.');
       if (this.context.state !== 'running' || this.inputEndedDuringSetup || this.streams.some((stream) => !stream.getAudioTracks().some((track) => track.readyState === 'live'))) {
         throw new Error('An audio input stopped during setup. Check Pip’s microphone and system-audio permissions, then restart the app.');
       }
-      if (systemAudio) this.silenceTimer = setTimeout(() => {
-        if (this.running && !this.systemSignalSeen) this.onWarning('No computer sound detected yet. Play meeting audio and watch the System meter. A silent meter can mean the system-audio permission is missing.');
-      }, 12000);
+      if (systemAudio) this.silenceTimer = setTimeout(() => this.reportSystemQuiet(), 12000);
     } catch (error) {
       this.running = false;
       await this.cleanup();
       throw error;
-    } finally { this.starting = false; }
+    } finally { this.starting = false; signal?.removeEventListener('abort', cancelSetup); }
   }
 
   attachInput(stream, inputIndex) {
@@ -187,9 +210,33 @@ export class MeetingCapture {
     this.onEnded(reason);
   }
 
+  reportSystemQuiet() {
+    if (!this.running || this.stopping || this.systemSignalSeen) return;
+    this.systemQuietWarningActive = true;
+    // Silence is not evidence of denied permission: live inputs can legitimately
+    // be quiet, and a person speaking nearby only exercises the microphone.
+    const detail = this.microphoneSignalSeen
+      ? 'Microphone sound was detected. People speaking near you use the microphone; Computer sound measures audio played by apps.'
+      : 'Both inputs are quiet. Speak to test the microphone, or play meeting audio to test Computer sound.';
+    this.onWarning(`No computer sound detected yet. ${detail}`, { code: 'system-audio-quiet' });
+  }
+
+  clearSystemQuietWarning() {
+    if (!this.systemQuietWarningActive) return;
+    this.systemQuietWarningActive = false;
+    this.onWarning('', { code: 'system-audio-quiet' });
+  }
+
   handleMessage(data) {
     if (data?.type === 'levels') {
-      if (data.system > 0.001) this.systemSignalSeen = true;
+      const microphoneWasSeen = this.microphoneSignalSeen;
+      if (data.microphone >= CAPTURE_SIGNAL_THRESHOLD) this.microphoneSignalSeen = true;
+      if (data.system >= CAPTURE_SIGNAL_THRESHOLD) {
+        this.systemSignalSeen = true;
+        this.clearSystemQuietWarning();
+      } else if (this.systemQuietWarningActive && !microphoneWasSeen && this.microphoneSignalSeen) {
+        this.reportSystemQuiet();
+      }
       this.onLevels({ microphone: data.microphone, system: data.system });
     } else if (data?.type === 'chunk') {
       const chunk = {
@@ -198,7 +245,10 @@ export class MeetingCapture {
       };
       const callback = Promise.resolve().then(() => this.onChunk(chunk));
       this.pendingCallbacks.add(callback);
-      callback.catch(() => this.onWarning('A recorded audio segment could not be handed to the transcript queue. Stop and save the recording before continuing.'))
+      callback.catch(() => {
+        this.systemQuietWarningActive = false;
+        this.onWarning('A recorded audio segment could not be handed to the transcript queue. Stop and save the recording before continuing.', { code: 'chunk-delivery-failed' });
+      })
         .finally(() => this.pendingCallbacks.delete(callback));
     } else if (data?.type === 'flushed' && this.flushResolve) {
       this.flushResolve(); this.flushResolve = null;
@@ -230,6 +280,7 @@ export class MeetingCapture {
 
   async cleanup() {
     clearTimeout(this.silenceTimer);
+    this.clearSystemQuietWarning();
     for (const stream of this.streams) for (const track of stream.getTracks()) track.stop();
     this.streams = [];
     for (const source of this.sources) source.disconnect();
@@ -239,6 +290,7 @@ export class MeetingCapture {
     if (this.context && this.context.state !== 'closed') await this.context.close();
     if (this.node) { this.node.port.onmessage = null; this.node.onprocessorerror = null; }
     this.node = null; this.context = null; this.sink = null;
+    this.microphoneSignalSeen = false;
     this.systemSignalSeen = false;
     this.onLevels({ microphone: 0, system: 0 });
   }

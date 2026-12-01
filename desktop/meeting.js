@@ -342,7 +342,6 @@ function applyConfig(nextConfig, { resetForm = false, enableAI = false } = {}) {
   const connected = config.backendConnected ?? config.aiConfigured;
   $('#backend-connection-status').textContent = config.backendError || (config.backendAuth === 'google' ? 'Using Google sign-in. No connection code is needed.' : connected ? config.aiConfigured ? 'Custom backend connected. AI transcription and analysis are ready.' : 'Custom backend connected. AI setup is still needed on the server.' : 'No custom backend connected. Google sign-in is the normal setup.');
   $('#backend-connection-status').classList.toggle('error-text', Boolean(config.backendError));
-  if (config.platform === 'darwin') $('#audio-permission-help').textContent = 'macOS asks when audio starts. Allow Pip under Microphone and System Audio Recording Only in System Settings → Privacy & Security. The audio-only permission may appear inside Screen & System Audio Recording. Pip uses its own window as the required video source; it does not capture your desktop.';
   if (!config.aiConfigured) {
     $('#transcribe-enabled').checked = false;
     $('#summary-mode').value = 'demo';
